@@ -1,4 +1,4 @@
-// Beschreibungen genormter Fehlercodes. Herstellereigene Codes lassen sich nicht allgemein übersetzen.
+// Beschreibungen genormter Fehlercodes. Herstellereigene Codes gelten nur für VW und beginnen mit „VW:“.
 (function (root) {
   'use strict';
 
@@ -288,9 +288,6 @@
     P2146: 'Einspritzventile Gruppe A: Spannungsversorgung unterbrochen',
     P2147: 'Einspritzventile Gruppe A: Versorgungsspannung zu niedrig',
     P2148: 'Einspritzventile Gruppe A: Versorgungsspannung zu hoch',
-    P2149: 'Einspritzventile Gruppe B: Spannungsversorgung unterbrochen',
-    P2150: 'Einspritzventile Gruppe B: Versorgungsspannung zu niedrig',
-    P2151: 'Einspritzventile Gruppe B: Versorgungsspannung zu hoch',
     P2181: 'Kühlsystem arbeitet nicht wie erwartet',
     P2187: 'Gemisch im Leerlauf zu mager, Bank 1',
     P2188: 'Gemisch im Leerlauf zu fett, Bank 1',

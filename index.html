@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="light dark">
 <title>OBD Diagnose</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="style.css?v=4">
+<link rel="stylesheet" href="style.css?v=5">
 </head>
 <body>
 <header>
@@ -41,7 +41,7 @@
       <ul id="error-steps"></ul>
       <div id="engine-box" hidden>
         <button id="engine-only" class="main">Nur den Motor lesen</button>
-        <p class="hint">Fehlercodes und Istwerte des Motors über Standard-OBD2. Airbag, ABS und die übrigen Steuergeräte sind nicht dabei.</p>
+        <p class="hint">Fehlercodes und Messwerte des Motors. Das Verbinden kann bis zu 30 Sekunden dauern. Airbag, ABS und die übrigen Steuergeräte sind nicht dabei.</p>
       </div>
       <div id="faillog" hidden>
         <button class="copy-log">Protokoll kopieren</button>
@@ -62,7 +62,7 @@
       </ul>
       <p id="diag" class="hint"></p>
     </div>
-    <p class="hint">Version 4</p>
+    <p class="hint">Version 5</p>
   </section>
 
   <!-- Standard-OBD2 -->
@@ -157,11 +157,11 @@
 </dialog>
 
 <!-- Die Nummer bei jeder Änderung erhöhen, sonst zeigt das Handy die alte Version aus dem Zwischenspeicher. -->
-<script src="obd.js?v=4"></script>
-<script src="codes.js?v=4"></script>
-<script src="vwdata.js?v=4"></script>
-<script src="vw.js?v=4"></script>
-<script src="vwsim.js?v=4"></script>
-<script src="app.js?v=4"></script>
+<script src="obd.js?v=5"></script>
+<script src="codes.js?v=5"></script>
+<script src="vwdata.js?v=5"></script>
+<script src="vw.js?v=5"></script>
+<script src="vwsim.js?v=5"></script>
+<script src="app.js?v=5"></script>
 </body>
 </html>

@@ -21,14 +21,17 @@
   // Wege, dem Adapter Nachrichten ohne Auffüllen auf 8 Byte zu entlocken. Der erste ist am schnellsten.
   // Protokoll B ist der Weg von VAG Blocks, für Adapter, die ATV1 nicht oder nur scheinbar können.
   // Die Wege ohne Antwortzähler sind für Adapter, die sich an der zusätzlichen Ziffer aufhängen.
+  // plain: Manche Nachbauten hängen sich an ATV1 auf. Vielleicht senden sie ohne ATV1 von selbst in der richtigen Länge.
   const WAYS = [
     { name: 'ATV1 mit Antwortzähler', own: false, count: true },
     { name: 'ATV1 ohne Antwortzähler', own: false, count: false },
     { name: 'Protokoll B mit Antwortzähler', own: true, count: true },
     { name: 'Protokoll B ohne Antwortzähler', own: true, count: false },
+    { name: 'ohne ATV1', own: false, count: false, plain: true },
   ];
 
   const hex = (bytes) => bytes.map((b) => b.toString(16).toUpperCase().padStart(2, '0')).join('');
+  const setup = (address) => [address, 0xc0, 0x00, 0x10, 0x00, 0x03, 0x01];
 
   function isRead(p) {
     const [a, b, c, d] = p;
@@ -90,6 +93,8 @@
     constructor(elm, clock = CLOCK) {
       this.elm = elm;
       this.clock = clock;
+      this.link = 'VW-Protokoll TP 2.0 über CAN';
+      this.engineOnly = false;
       this.sentAt = 0;
       this.header = null;
       this.channel = null;
@@ -133,15 +138,26 @@
         if (!(await this._at('ATPBC001')) || !(await this._at('ATSPB'))) return false;
       } else {
         await this._at('ATSP6');
-        if (!(await this._at('ATV1'))) return false;
+        // Eine genormte Anfrage zuerst: Damit steht der CAN-Teil, bevor das Format umgestellt wird.
+        if (way.plain) await this._command('0100', FRAME_TIMEOUT);
+        else if (!(await this._at('ATV1'))) return false;
         await this._at('ATCAF0'); // Protokoll B ist mit C0 schon ohne Umformung eingestellt
       }
       await this._at('ATAT0');
       await this._at('ATST' + WAIT);
       // Ein weiter Filter spart den Filterwechsel zwischen Aufbau und Kanal, also Bluetooth-Zeit.
       this.wide = !way.own && this.useCount && (await this._at('ATCF200')) && (await this._at('ATCM600'));
+      if (way.plain) {
+        // Nur fürs Protokoll: Nimmt das Gateway die Nachricht in der Länge an, die der Adapter daraus macht?
+        this.header = SETUP_ID;
+        this.filter = SETUP_ID + GATEWAY;
+        await this._command('ATSH200');
+        await this._command('ATCRA21F');
+        await this._command(hex(setup(GATEWAY)), FRAME_TIMEOUT);
+      }
       return true;
     }
+
     async _raw(id, bytes, count) {
       if (this.header !== id) {
         await this._command('ATSH' + id.toString(16).toUpperCase());
@@ -181,7 +197,7 @@
       if (this.dirty) await this._configure(this.way);
       let slow = false;
       for (let i = 0; i < tries; i++) {
-        const answer = (await this._raw(SETUP_ID, [address, 0xc0, 0x00, 0x10, 0x00, 0x03, 0x01], 1))[0];
+        const answer = (await this._raw(SETUP_ID, setup(address), 1))[0];
         let tx = USUAL_TX;
         if (this.useCount) {
           if (!answer || answer.data.length < 7) continue;
@@ -319,13 +335,15 @@
 
     // ---------- Für die Oberfläche ----------
 
-    // Probiert die Wege durch, bis ein Steuergerät antwortet. Sonst sagt kind am Fehler, woran es lag.
+    // Probiert die Wege durch, bis ein Steuergerät antwortet. Sonst sagt kind am Fehler, woran es lag,
+    // und hung, ob sich der Adapter dabei irgendwann aufgehängt hat.
     start(onStep = () => {}) {
       return this._exclusive(async () => {
         let problem = new ChannelError('Dieser Adapter kann das VW-Protokoll nicht.', 'adapter');
         let hung = false; // beim vorigen Weg hängen geblieben
+        let everHung = false;
         for (const [i, way] of WAYS.entries()) {
-          if (!way.count && !hung) continue;
+          if (way.plain ? !everHung && !['adapter', 'bus'].includes(problem.kind) : !way.count && !hung) continue;
           hung = false;
           if (i) this.dirty = true;
           onStep(i ? `Anderer Weg wird probiert, ${i + 1} von ${WAYS.length} …` : 'Steuergeräte werden angesprochen …');
@@ -345,9 +363,11 @@
           } catch (e) {
             if (!(e instanceof ChannelError) || this.elm.closed) throw e;
             hung = this.dirty;
+            everHung = everHung || hung;
             problem = this._further(problem, e);
           }
         }
+        problem.hung = everHung;
         if (problem.kind === 'silent') problem.message = 'Kein Steuergerät antwortet über das VW-Protokoll. Ist die Zündung an?';
         this.dirty = true;
         throw problem;
@@ -355,6 +375,7 @@
     }
 
     _further(a, b) { return PROGRESS.indexOf(b.kind) >= PROGRESS.indexOf(a.kind) ? b : a; }
+
     // Liefert null, wenn stopped() die Suche beendet hat.
     modules(onStep = () => {}, stopped = () => false) {
       return this._exclusive(async () => {
@@ -429,5 +450,152 @@
     release() { return this._exclusive(() => this._close()); }
   }
 
-  root.VW = { VwBus, isRead, parseIdent, parseCodes, parseModuleList };
+  // ---------- Motorsteuergerät über die K-Leitung ----------
+
+  // Für Adapter, die das VW-Protokoll auf dem CAN-Bus nicht schaffen. Der Dieselmotor hängt zusätzlich an der
+  // älteren K-Leitung und versteht dort dieselben KWP2000-Abfragen. Er meldet sich als Gerät 10, wir sind F1.
+  // Adressen und Startarten: https://github.com/gmenounos/kw1281test/pull/199
+  const ENGINE = { number: 0x01, address: 0x01 };
+  const LINE_ID = 0x10;
+  const LINE_WAYS = [
+    { name: 'laufende OBD-Verbindung' },
+    { name: 'schneller Start an Adresse 10', protocol: '5', init: 'ATFI' },
+    { name: 'langsamer Start an Adresse 01', protocol: '4', address: 'ATIIA01', init: 'ATSI' },
+  ];
+
+  // Zeilen mit falscher Länge oder Prüfsumme fallen weg, damit nie halbe Daten angezeigt werden.
+  function parseLine(reply) {
+    const out = [];
+    for (const l of reply.split(/[\r\n]+/)) {
+      const line = l.replace(/[\s\0]/g, '');
+      if (!/^([0-9A-F]{2}){5,}$/.test(line)) continue;
+      const b = line.match(/../g).map((x) => parseInt(x, 16));
+      if (b[1] !== 0xf1 || b[2] !== LINE_ID) continue;
+      const short = b[0] & 0x3f;
+      const start = short ? 3 : 4; // lange Nachrichten haben ein eigenes Längenbyte
+      const sum = b.slice(0, -1).reduce((s, x) => s + x, 0) & 255;
+      if (b.length === start + (short || b[3]) + 1 && sum === b[b.length - 1]) out.push(b.slice(start, -1));
+    }
+    return out;
+  }
+
+  class EngineLine extends VwBus {
+    constructor(elm, clock) {
+      super(elm, clock);
+      this.link = 'KWP2000 über die K-Leitung, nur Motor';
+      this.engineOnly = true;
+      this.way = LINE_WAYS[0];
+    }
+
+    async _connectLine(way) {
+      const { elm } = this;
+      this.channel = null;
+      if (this.dirty) await elm.reset();
+      this.dirty = false;
+      if (!way.init && !['4', '5'].includes(elm.online) && (await elm._probe('4')) !== 'ok' && (await elm._probe('5')) !== 'ok') {
+        throw new ChannelError('Der Motor antwortet nicht. Ist die Zündung an?', 'silent');
+      }
+      await this._at('ATAL'); // sonst sind Antworten auf 7 Byte begrenzt
+      await this._at('ATST64');
+      if (!(await this._at('ATSH8110F1'))) throw new ChannelError('Der Adapter versteht einen nötigen Befehl nicht.', 'adapter');
+      await this._at('ATWM8110F13E'); // hält die Verbindung wach, solange nichts gelesen wird
+      if (way.init) {
+        await elm.quiet();
+        await this._at('ATSP' + way.protocol);
+        if (way.address) await this._at(way.address);
+        const reply = await this._command(way.init, 15000);
+        if (!reply.includes('OK') || /ERROR|\?/.test(reply)) throw new ChannelError('Der Motor nimmt auf diesem Weg keine Verbindung an.', 'silent');
+        elm.online = way.protocol;
+      }
+      this.channel = { address: ENGINE.address, session: false };
+    }
+
+    async _exchange(payload) {
+      const [service, id] = payload;
+      for (let i = 0; i < 5; i++) {
+        const reply = await this._command(hex(payload), 6000);
+        const messages = parseLine(reply);
+        const answer = messages.find((m) => m[0] === service + 0x40 && (service === 0x18 || m[1] === id));
+        if (answer) return answer.slice(1);
+        const refusals = messages.filter((m) => m[0] === 0x7f && m[1] === service);
+        const final = refusals.find((m) => m[2] !== 0x78);
+        if (final) throw new RefusedError(final[2]);
+        if (reply.includes('?')) throw new ChannelError('Der Adapter versteht einen nötigen Befehl nicht.', 'adapter');
+        if (!refusals.length) throw new ChannelError('Der Motor hat nicht lesbar geantwortet.', /ERROR/.test(reply) ? 'bus' : 'silent');
+        await this.clock.sleep(300); // 78: Antwort dauert noch
+      }
+      throw new ChannelError('Das Steuergerät hat nicht rechtzeitig geantwortet.');
+    }
+
+    async _request(address, payload, session) {
+      if (!isRead(payload)) throw new Error('Diese App liest nur, der Befehl ist gesperrt.');
+      for (let attempt = 0; ; attempt++) {
+        try {
+          if (!this.channel) await this._connectLine(this.way);
+          if (session && !this.channel.session) {
+            await this._exchange([0x10, 0x89]);
+            this.channel.session = true;
+          }
+          return await this._exchange(payload);
+        } catch (e) {
+          if (!(e instanceof ChannelError) || this.elm.closed || attempt === 2) throw e;
+          if (!attempt) continue; // erst nur noch einmal fragen, dann neu verbinden
+          this.channel = null;
+          this.dirty = true;
+        }
+      }
+    }
+
+    // Messwerte oder Fehlerspeicher, eines davon muss antworten, notfalls in einer Diagnosesitzung.
+    async _usable() {
+      let problem;
+      for (const session of [false, true]) {
+        if (session) {
+          if (!(problem instanceof RefusedError)) break;
+          await this._exchange([0x10, 0x89]);
+          this.channel.session = true;
+        }
+        for (const payload of [[0x21, 0x01], [0x18, 0x02, 0xff, 0x00]]) {
+          try {
+            await this._exchange(payload);
+            return;
+          } catch (e) {
+            if (!(e instanceof RefusedError) && e.kind !== 'silent') throw e;
+            if (!(problem instanceof RefusedError)) problem = e;
+          }
+        }
+      }
+      throw problem;
+    }
+
+    start(onStep = () => {}) {
+      return this._exclusive(async () => {
+        let problem;
+        for (const [i, way] of LINE_WAYS.entries()) {
+          onStep(i ? `Motor: anderer Weg wird probiert, ${i + 1} von ${LINE_WAYS.length} …` : 'Motor wird angesprochen …');
+          this.elm.note(`Motor, Weg ${i + 1}: ${way.name}`);
+          try {
+            if (i) this.dirty = true;
+            await this._connectLine(way);
+            await this._usable();
+            this.way = way;
+            return;
+          } catch (e) {
+            if (!(e instanceof ChannelError || e instanceof RefusedError) || this.elm.closed) throw e;
+            problem = e;
+          }
+        }
+        this.channel = null;
+        this.dirty = true;
+        throw problem;
+      });
+    }
+
+    async modules() { return [{ ...ENGINE }]; }
+
+    // Die Verbindung bleibt offen, der Adapter hält sie selbst wach.
+    async _close() { /* nichts zu tun */ }
+  }
+
+  root.VW = { VwBus, EngineLine, isRead, parseIdent, parseCodes, parseModuleList };
 })(window);

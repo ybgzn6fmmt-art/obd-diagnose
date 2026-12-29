@@ -240,7 +240,12 @@
         latency: 30,        // ms je Richtung über Bluetooth
         kline: 'slow',      // genormtes OBD über die K-Leitung. 'slow': nur mit ATSP4, 'fast': nur mit ATSP5, 'none': gar nicht
         obdCan: false,      // true: genormtes OBD antwortet auch über CAN, mit ATSP6 und ATCAF1
+        engineKwp: 'obd',   // VW-Abfragen an den Motor über die K-Leitung: 'obd' nach dem genormten Start, 'fast' nur mit ATFI an 10,
+                            // 'slow' nur mit ATSI an 01, 'none' gar nicht
+        engineSession: false, // true: der Motor verlangt dafür erst 10 89
         atv1: true,         // false: Adapter kennt ATV1 nicht, nur ATPBC001 + ATSPB
+        pb: true,           // false: Adapter sagt zu ATPBC001 OK, sendet dann aber mit falscher Geschwindigkeit
+        pad: true,          // false: Adapter füllt ohne ATV1 nicht auf 8 Byte auf, solange ATCAF0 gilt
         vw: true,           // false: auf dem CAN-Bus antwortet niemand
         ignition: true,
         drop: 0,            // Wahrscheinlichkeit, dass ein Frame verloren geht
@@ -465,7 +470,9 @@
 
     _reset() {
       this.seed = this.seed || this.opt.seed;
+      this._dropLine();
       Object.assign(this, {
+        long: false, iia: 0x33,
         echo: true, linefeed: false, spaces: true, headers: false, dlc: false, responses: true,
         protocol: '0', auto: true, connected: false, adaptive: 1, st: 0x32, caf: true, variable: false,
         header: null, cra: null, cf: null, cm: null, pb: [0xe0, 0x04],
@@ -506,18 +513,25 @@
       if ((m = /^(?:SP|TP)(A?)([0-9A-C])$/.exec(c)) || (m = /^(?:SP|TP)()(A)$/.exec(c))) {
         this.protocol = m[2];
         this.auto = m[2] === '0' || m[1] === 'A';
-        this.connected = false;
+        this._dropLine();
         return ok;
       }
+      if (c === 'FI' || c === 'SI') {
+        if (c === 'FI' ? this.protocol !== '5' : !'34'.includes(this.protocol)) return unknown;
+        const [text, ms] = this._startLine();
+        return [text.trim(), ms];
+      }
+      if ((m = /^IIA([0-9A-F]{2})$/.exec(c))) { this.iia = parseInt(m[1], 16); return ok; }
+      if (c === 'AL' || c === 'NL') { this.long = c === 'AL'; return ok; }
       if (c === 'DPN') return [(this.auto ? 'A' : '') + this.protocol, 3];
       if (c === 'DP') return [(this.auto ? 'AUTO' : 'PROTOCOL ' + this.protocol), 3];
-      if (c === 'PC') { this.connected = false; return ok; }
+      if (c === 'PC') { this._dropLine(); return ok; }
       if ((m = /^PB([0-9A-F]{2})([0-9A-F]{2})$/.exec(c))) { this.pb = [parseInt(m[1], 16), parseInt(m[2], 16)]; return ok; }
       if ((m = /^SH([0-9A-F]{3}|[0-9A-F]{6})$/.exec(c))) { this.header = m[1]; return ok; }
       if ((m = /^CRA([0-9A-FX]{3})?$/.exec(c))) { this.cra = m[1] || null; if (!m[1]) this.cf = this.cm = null; return ok; }
       if (c === 'AR') { this.cra = this.cf = this.cm = null; return ok; }
       if ((m = /^C([FM])([0-9A-F]{3})$/.exec(c))) { this[m[1] === 'F' ? 'cf' : 'cm'] = parseInt(m[2], 16); return ok; }
-      if (/^(KW[01]|AL|NL|BI|FE|M[01]|IB(10|96)|IIA[0-9A-F]{2}|S[WI][0-9A-F]{0,2}|WM[0-9A-F]*|FCS[MHD][0-9A-F]*|CP[0-9A-F]{2})$/.test(c)) return ok;
+      if (/^(KW[01]|BI|FE|M[01]|IB(10|96)|S[WI][0-9A-F]{0,2}|WM[0-9A-F]*|FCS[MHD][0-9A-F]*|CP[0-9A-F]{2})$/.test(c)) return ok;
       return unknown;
     }
 
@@ -558,11 +572,11 @@
 
     _canRequest(data, count, t, wait) {
       const user = this.protocol === 'B';
-      if (user && (this.pb[1] !== 0x01 || !(this.pb[0] & 0x80))) return wait('CAN ERROR', 120);
+      if (user && (!this.opt.pb || this.pb[1] !== 0x01 || !(this.pb[0] & 0x80))) return wait('CAN ERROR', 120);
       if (!this.opt.ignition) return wait('CAN ERROR', 120);
       const format = user ? (this.pb[0] & 15) === 1 && this.caf : this.caf;
       if (data.length > (format ? 7 : 8)) return wait('?', 2);
-      const variable = user ? !!(this.pb[0] & 0x40) || this.variable : this.variable;
+      const variable = user ? !!(this.pb[0] & 0x40) || this.variable : this.variable || (!this.opt.pad && !this.caf);
       const frame = format ? [data.length, ...data] : data.slice();
       while (!variable && frame.length < 8) frame.push(0);
 
@@ -598,21 +612,55 @@
       return frames;
     }
 
-    _klineRequest(data, count, t, wait) {
+    // Ohne Verkehr hält das Steuergerät die Sitzung noch 5 Sekunden offen und nimmt so lange keinen neuen Start an.
+    _dropLine() {
+      if (this.connected) this.lineOpen = this.time + 5000;
+      this.connected = false;
+    }
+
+    _startLine() {
       const slow = this.protocol !== '5';
-      const works = this.opt.ignition && this.protocol === { slow: '4', fast: '5' }[this.opt.kline];
-      if (!works) return wait(`BUS INIT: ${slow ? '...' : ''}ERROR`, slow ? 2600 : 400);
+      const own = slow ? this.iia === 0x01 : this._toEngine(); // Start gezielt am Motorsteuergerät statt genormt
+      const speed = { 4: 'slow', 5: 'fast' }[this.protocol];
+      const works = this.opt.ignition && speed && (own ? this.opt.engineKwp : this.opt.kline) === speed && !(this.time < this.lineOpen);
+      if (works) {
+        this.connected = true;
+        this.lineKind = own ? speed : 'obd';
+        this.lineSession = { session: false };
+      }
+      return [`BUS INIT: ${slow ? '...' : ''}${works ? 'OK' : 'ERROR'}\r`, slow ? 2600 : 400];
+    }
+
+    _toEngine() { return /^8.10F1$/.test(this.header || ''); }
+
+    // VW-Abfrage direkt an das Motorsteuergerät
+    _engineKwp(data) {
+      if (this.lineKind !== this.opt.engineKwp) return [];
+      const engine = this.modules.find((m) => m.number === 0x01);
+      this.requests.push({ module: 'K-Leitung', request: data.map((b) => hex(b)).join(' ') });
+      if (this.opt.engineSession && data[0] !== 0x10 && !this.lineSession.session) return [[0x7f, data[0], 0x80]];
+      const channel = engine.ch;
+      engine.ch = this.lineSession;
+      const answer = engine._answer(data);
+      engine.ch = channel;
+      return [answer];
+    }
+
+    _klineRequest(data, count, t, wait) {
       let prefix = '';
       let ms = 0;
-      if (!this.connected) { this.connected = true; prefix = `BUS INIT: ${slow ? '...' : ''}OK\r`; ms = slow ? 2600 : 400; }
+      if (!this.connected) {
+        [prefix, ms] = this._startLine();
+        if (!this.connected) return wait(prefix.trim(), ms);
+      }
       // Ein für den CAN-Bus gesetzter Kopf gilt weiter, bis er zurückgesetzt wird.
-      const messages = !this.header || /^C.33F1$/.test(this.header) ? this._obd(data) : [];
+      const messages = this._toEngine() ? this._engineKwp(data) : !this.header || /^C.33F1$/.test(this.header) ? this._obd(data) : [];
       const shown = count ? messages.slice(0, count) : messages;
       const lines = shown.map((d) => {
         if (!this.headers) return this._line('', d);
-        const all = [0x80 | d.length, 0xf1, 0x10, ...d];
+        const all = d.length < 64 ? [0x80 | d.length, 0xf1, 0x10, ...d] : [0x80, 0xf1, 0x10, d.length, ...d];
         all.push(all.reduce((s, b) => s + b, 0) & 255);
-        return all.map((b) => hex(b)).join(this.spaces ? ' ' : '');
+        return all.slice(0, this.long ? all.length : 11).map((b) => hex(b)).join(this.spaces ? ' ' : '');
       });
       ms += 70 + 35 * shown.length + (count && shown.length === count ? 0 : this.adaptive ? 60 : this.st * 4.096);
       return wait(prefix + (lines.length ? lines.join('\r') : 'NO DATA'), ms);

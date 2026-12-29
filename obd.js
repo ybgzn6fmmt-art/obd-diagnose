@@ -136,6 +136,9 @@
   // ---------- ELM327 ----------
 
   const BASICS = ['ATE0', 'ATL0', 'ATS0', 'ATH1'];
+  const CLOCK = { now: () => performance.now(), sleep: (ms) => new Promise((r) => setTimeout(r, ms)) };
+  // So lange hält ein Steuergerät die K-Leitung nach der letzten Nachricht offen. Vorher nimmt es keinen neuen Start an.
+  const LINE_QUIET = 5500;
 
   class Elm {
     constructor(transport) {
@@ -147,6 +150,9 @@
       this.closed = false;
       this.onclose = null;
       this.fresh = false; // direkt nach reset() ohne weitere Befehle
+      this.online = null; // Nummer des Protokolls, über das gerade ein Steuergerät antwortet
+      this.lineEnd = -Infinity; // wann die letzte Verbindung über die K-Leitung endete
+      this.clock = transport.clock || CLOCK;
       this.timeScale = 1; // Tests verkürzen damit alle Wartezeiten
       this.log = [];
       this.started = Date.now();
@@ -189,6 +195,10 @@
       if (this.closed) throw new Error('Keine Verbindung zum Adapter.');
       const show = (reply) => reply.replace(/[\r\n]+/g, ' | ').replace(/\0/g, '').trim();
       this.buffer = '';
+      if (/^AT(Z|PC|SP.)\r/.test(text)) {
+        if (['3', '4', '5'].includes(this.online)) this.lineEnd = this.clock.now();
+        this.online = null;
+      }
       this._note('> ' + (text.trim() || 'Leerzeichen'));
       let timer;
       try {
@@ -254,9 +264,15 @@
       this.fresh = true;
     }
 
+    async quiet() {
+      const wait = this.lineEnd + LINE_QUIET - this.clock.now();
+      if (wait > 0) await this.clock.sleep(wait);
+    }
+
     // Fragt ein einzelnes Protokoll nach genormtem OBD2.
     async _probe(number) {
       await this.send('ATPC');
+      if (number !== '6') await this.quiet();
       await this.send('ATSP' + number);
       let raw;
       try {
@@ -266,16 +282,34 @@
         return 'hang';
       }
       if (parseMessages(raw, number).some((m) => m.data[0] === 0x41)) {
-        this.protocol = number;
+        this.protocol = this.online = number;
         return 'ok';
       }
       return !findError(raw) && /NO DATA/i.test(raw) ? 'silent' : 'error';
+    }
+
+    // Zurück zu Standard-OBD2 über das Protokoll, das zuletzt geantwortet hat.
+    async resume() {
+      await this.reset();
+      return (await this._probe(this.protocol)) === 'ok';
+    }
+
+    // Nur fürs Protokoll: Daran lässt sich erkennen, welcher Chip im Adapter steckt.
+    async _identify() {
+      for (const cmd of ['AT@1', 'STI', 'ATPPS']) {
+        try {
+          await this.send(cmd, 2000);
+        } catch (e) {
+          if (!e.hang) throw e;
+        }
+      }
     }
 
     // Grenzt ein, warum das Auto nicht antwortet. Bei 'ok' ist Standard-OBD2 danach fertig eingestellt.
     async diagnose(onStep = () => {}) {
       onStep('Adapter wird geprüft …');
       await this.reset();
+      await this._identify();
       const result = { voltage: await this.voltage(), can: 'silent', kline: 'silent' };
       onStep('CAN-Bus wird geprüft …');
       result.can = await this._probe('6');
@@ -300,6 +334,7 @@
       for (const [number, name] of tries) {
         onStep(`${name} …`);
         await this.send('ATPC');
+        if (number !== '6') await this.quiet();
         await this.send('ATSP' + number);
         let raw;
         try {
@@ -311,7 +346,10 @@
         if (findError(raw) || /NO DATA/i.test(raw)) continue;
         const dpn = (await this.send('ATDPN')).toUpperCase().replace(/[^0-9A-F]/g, '');
         this.protocol = number === '0' ? dpn.slice(-1) || '6' : number;
-        if (parseMessages(raw, this.protocol).some((m) => m.data[0] === 0x41)) return;
+        if (parseMessages(raw, this.protocol).some((m) => m.data[0] === 0x41)) {
+          this.online = this.protocol;
+          return;
+        }
         unreadable = true;
       }
       throw new Error(unreadable

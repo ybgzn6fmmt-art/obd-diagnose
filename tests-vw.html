@@ -350,6 +350,87 @@
     }
   }
 
+  // ---------- Der Adapter aus dem Protokoll vom echten Golf: ATV1 hängt, Protokoll B meldet CAN ERROR ----------
+
+  const REAL = { hang: 'v1', pb: false };
+  // Motor über die K-Leitung: Fehler, Bauteil und Messwerte müssen mit dem Simulator übereinstimmen.
+  const engineLine = async (car, line) => {
+    const list = await line.modules();
+    const res = await line.readModule(list[0]);
+    const block = await line.readBlock(list[0], 1);
+    return all(same('Liste', list, [ENGINE]), must('Fehlerspeicher: ' + (res.error || 'falsch'), judge(car.sim, ENGINE, res) === 'right'),
+      same('Felder', block.map((f) => f.id), [1, 39, 30, 26]), same('Unbekannter Block', await message(line.readBlock(list[0], 200)), 'Diesen Messwertblock gibt es hier nicht.'));
+  };
+
+  test('Adapter aus dem Protokoll: Ursache erkannt, Ablauf wie am Auto', async (start) => {
+    const car = await start(REAL);
+    const e = await caught(car.bus.start());
+    const log = car.elm.logText();
+    const found = await car.elm.diagnose(() => {});
+    return all(didHang(car), same('hung', e.hung, true), same('Diagnose', found, { voltage: 12.4, can: 'silent', kline: 'ok' }),
+      must('CAN ERROR fehlt', /CAN ERROR/.test(log)), must('Weg ohne ATV1 fehlt', /# Weg 5/.test(log)), await engineReadable(car, '4'));
+  });
+  test('Adapter aus dem Protokoll, sendet ohne ATV1 in richtiger Länge: alles gelesen', async (start) => {
+    const car = await start({ ...REAL, pad: false });
+    return all(complete(await readAll(car)), didHang(car));
+  });
+  for (const [name, options] of [
+    ['nach dem genormten Start', {}], ['nur mit schnellem Start', { engineKwp: 'fast' }], ['nur mit langsamem Start an 01', { engineKwp: 'slow' }],
+    ['erst in einer Diagnosesitzung', { engineSession: true }], ['genormter Start schnell', { kline: 'fast' }],
+  ]) {
+    test(`Motor über die K-Leitung, ${name}`, async (start) => {
+      const car = await start({ ...REAL, ...options });
+      await caught(car.bus.start());
+      await car.elm.diagnose(() => {});
+      const line = new VW.EngineLine(car.elm, car.sim.clock);
+      await line.start();
+      return engineLine(car, line);
+    });
+    test(`Motor über die K-Leitung, ${name}, ohne vorherige Diagnose`, async (start) => {
+      const car = await start({ ...REAL, ...options });
+      const line = new VW.EngineLine(car.elm, car.sim.clock);
+      await line.start();
+      return engineLine(car, line);
+    });
+  }
+  test('Motor kennt VW-Abfragen über die K-Leitung nicht: zurück zu Standard-OBD2', async (start) => {
+    const car = await start({ ...REAL, engineKwp: 'none' });
+    await caught(car.bus.start());
+    await car.elm.diagnose(() => {});
+    const e = await caught(new VW.EngineLine(car.elm, car.sim.clock).start());
+    return all(must('Kein Fehler gemeldet', e instanceof Error), same('Standard-OBD2 wieder da', await car.elm.resume(), true), await engineReadable(car, '4'));
+  });
+  test('K-Leitung bricht mitten im Lesen ab: neu verbunden, nichts Falsches', async (start) => {
+    const car = await start(REAL);
+    const line = new VW.EngineLine(car.elm, car.sim.clock);
+    await line.start();
+    car.sim._dropLine();
+    car.sim.lineOpen = 0;
+    return engineLine(car, line);
+  });
+  test('K-Leitung: beschädigte Antworten werden verworfen', async (start) => {
+    const car = await start(REAL);
+    const line = new VW.EngineLine(car.elm, car.sim.clock);
+    await line.start();
+    const answer = car.sim._engineKwp.bind(car.sim);
+    const emit = car.sim._emit.bind(car.sim);
+    let broken = 0;
+    car.sim._engineKwp = (d) => { if (d[0] === 0x18 && !broken) broken = 1; return answer(d); };
+    car.sim._emit = (t) => { if (broken === 1) { broken = 2; t = t.replace(/0299/, '0298'); } emit(t); };
+    const res = await line.readModule(ENGINE);
+    return all(same('Nichts beschädigt', broken, 2), must('Fehlerspeicher: ' + (res.error || 'falsch'), judge(car.sim, ENGINE, res) === 'right'));
+  });
+  test('K-Leitung: Zündung aus', async (start) => {
+    const car = await start({ ...REAL, ignition: false });
+    return isKind(await caught(new VW.EngineLine(car.elm, car.sim.clock).start()), 'silent', 'bus');
+  });
+  test('K-Leitung: Schreibschutz gilt auch hier', async (start) => {
+    const car = await start(REAL);
+    const line = new VW.EngineLine(car.elm, car.sim.clock);
+    await line.start();
+    return same('Löschen', (await caught(line._request(0x01, [0x14, 0xff, 0x00]))).message, 'Diese App liest nur, der Befehl ist gesperrt.');
+  });
+
   const sims = [];
   const results = [];
   const runOne = async (i) => {

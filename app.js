@@ -9,7 +9,7 @@
   const ENGINE = 0x01;
   const GEARBOX = 0x02;
   const AIRBAG = 0x15;
-  const VERSION = 4;
+  const VERSION = 5;
 
   let elm = null;
   let connecting = null; // Adapter, mit dem gerade erst das Auto gesucht wird
@@ -176,6 +176,10 @@
       await explain(car, e);
       return;
     }
+    enterModules(car, newBus);
+  }
+
+  function enterModules(car, newBus) {
     ready(car);
     bus = newBus;
     chain = Promise.resolve();
@@ -199,10 +203,11 @@
   async function engineOnly() {
     const car = held;
     if (!car) return;
-    mode = 'obd';
     begin(car);
     setState('Motor wird gelesen …');
     try {
+      if (await enterLine(car)) return;
+      mode = 'obd';
       await enterObd(car);
     } catch (e) {
       if (car.closed) failed(car, e);
@@ -214,6 +219,24 @@
     } finally {
       buttons(false);
     }
+  }
+
+  // VW-Fehlercodes und Messwertblöcke des Motors über die K-Leitung. Klappt das nicht, bleibt Standard-OBD2.
+  async function enterLine(car) {
+    if (!['4', '5'].includes(car.protocol)) return false;
+    const line = new window.VW.EngineLine(car);
+    try {
+      await line.start(setState);
+    } catch (e) {
+      if (car.closed) throw e;
+      car.note('Motor nur über Standard-OBD2: ' + errorText(e));
+      setState('Motor wird über Standard-OBD2 gelesen …');
+      if (!(await car.resume())) throw new Error('Der Motor hat zuletzt nicht mehr geantwortet.');
+      return false;
+    }
+    mode = 'vw';
+    enterModules(car, line);
+    return true;
   }
 
   function failed(car, e) {
@@ -263,15 +286,15 @@
     const check = await car.diagnose(setState);
     if (car.closed) throw new Error(LOST);
     const engine = check.can === 'ok' || check.kline === 'ok';
-    const found = verdict(problem.kind, check, engine);
-    car.note(`Prüfung: ${volts(check.voltage)}, CAN ${check.can}, K-Leitung ${check.kline}, Art ${problem.kind || 'unbekannt'}, Meldung: ${errorText(problem)}`);
+    const found = verdict(problem, check, engine);
+    car.note(`Prüfung: ${volts(check.voltage)}, CAN ${check.can}, K-Leitung ${check.kline}, Art ${problem.kind || 'unbekannt'}${problem.hung ? ' nach Hänger' : ''}, Meldung: ${errorText(problem)}`);
     car.note(`Vermutung: ${found.title}`);
     hold(car);
     setState(engine ? 'Adapter verbunden, nur Motor erreichbar' : 'Adapter verbunden, Auto antwortet nicht');
     showError({ ...found, engine, log: true });
   }
 
-  function verdict(kind, { voltage, can, kline }, engine) {
+  function verdict({ kind, hung }, { voltage, can, kline }, engine) {
     const weak = voltage != null && voltage < 11;
     const weakStep = weak && engine ? [`Der Adapter misst nur ${volts(voltage)}. Eine schwache Batterie kann die Verbindung stören.`] : [];
 
@@ -284,13 +307,13 @@
           'Bleibt es dabei, ist vermutlich der Adapter zu langsam für die übrigen Steuergeräte.'],
       };
     }
-    if (engine && (kind === 'adapter' || can === 'hang')) {
+    if (engine && (kind === 'adapter' || can === 'hang' || hung)) {
       return {
         title: 'Dein Adapter kann das VW-Protokoll wohl nicht',
         text: `Der Motor antwortet, die Zündung ist also an. ${can === 'hang'
           ? 'Auf dem CAN-Bus, über den die übrigen Steuergeräte laufen, hängt sich der Adapter aber auf.'
           : 'Sobald die App die übrigen Steuergeräte anspricht, macht der Adapter aber nicht mit.'} Für Airbag, ABS und die anderen brauchst du vermutlich einen anderen Adapter.`,
-        steps: ['Kopiere zuerst das Protokoll und lass es prüfen, bevor du etwas kaufst.', ...weakStep, 'Den Motor kannst du schon jetzt auslesen.'],
+        steps: ['Den Motor kannst du schon jetzt auslesen.', 'Kopiere das Protokoll und lass es prüfen, bevor du etwas kaufst.', ...weakStep],
       };
     }
     if (engine && (can === 'error' || (kind === 'bus' && can !== 'ok'))) {
@@ -570,7 +593,10 @@
     selection = { module: null, block: 1 };
     blockHistory = [];
     $('modules').replaceChildren();
-    $('scan').textContent = 'Alle auslesen';
+    $('scan').textContent = bus.engineOnly ? 'Motor auslesen' : 'Alle auslesen';
+    $('scan-intro').textContent = bus.engineOnly
+      ? 'Dein Adapter erreicht nur den Motor. Die App liest dort die VW-Fehlercodes, unter „Messwerte“ findest du Ladedruck, Luftmasse und mehr. Es wird nur gelesen, nichts gelöscht oder verändert.'
+      : 'Die App fragt nacheinander alle verbauten Steuergeräte nach gespeicherten Fehlern. Das kann einige Minuten dauern. Es wird nur gelesen, nichts gelöscht oder verändert.';
     $('scan-intro').hidden = false;
     $('scan-summary').hidden = $('copy-report').hidden = $('no-gearbox').hidden = true;
   }
@@ -632,7 +658,7 @@
     $('scan-summary').textContent = summary();
     $('scan-summary').hidden = false;
     $('copy-report').hidden = !results.length;
-    $('no-gearbox').hidden = scanInfo.stopped || !results.length || results.some(({ module }) => module.number === GEARBOX);
+    $('no-gearbox').hidden = current.engineOnly || scanInfo.stopped || !results.length || results.some(({ module }) => module.number === GEARBOX);
   }
 
   function summary() {
@@ -839,10 +865,11 @@
 
   async function loadAdapter() {
     const car = elm;
+    const { link } = bus;
     const box = $('adapter');
     const fill = (volt) => box.replaceChildren(
       row('Spannung am Adapter', volt),
-      row('Verbindung', 'VW-Protokoll TP 2.0 über CAN'),
+      row('Verbindung', link),
       row('Gefundene Steuergeräte', moduleList ? String(moduleList.length) : 'Noch nicht gesucht'),
     );
     fill(scan ? 'Wird nach dem Auslesen gemessen' : 'Wird gemessen …');
