@@ -53,6 +53,45 @@
   eq('Stummer Adapter', await dead.send('ATZ', 50).catch((e) => e.message), 'Der Adapter antwortet nicht.');
   eq('Danach getrennt', dead.closed, true);
 
+  // Nachgebauter Bluetooth-Adapter, der sich so streng verhält wie Bluefy
+  eq('Kennungen in voller Schreibweise', OBD.SERVICES.every((s) => /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(s)), true);
+  const fakeBluetooth = (listAll) => {
+    const demo = new DemoTransport();
+    const notify = Object.assign(new EventTarget(), { properties: { notify: true }, startNotifications: async () => {} });
+    const send = { properties: { writeWithoutResponse: true }, writeValue: async (b) => {
+      if (b.length > 20) throw new Error('zu lang');
+      demo.write(new TextDecoder().decode(b));
+    } };
+    demo.ondata = (t) => {
+      notify.value = new DataView(new TextEncoder().encode(t).buffer);
+      notify.dispatchEvent(new Event('characteristicvaluechanged'));
+    };
+    const service = { getCharacteristics: async () => [notify, send] };
+    const device = Object.assign(new EventTarget(), { name: 'IOS-Vlink', gatt: { connected: false, disconnect() { this.connected = false; } } });
+    device.gatt.connect = async () => {
+      device.gatt.connected = true;
+      return {
+        getPrimaryServices: async () => { if (!listAll) throw {}; return [service]; },
+        getPrimaryService: async (u) => { if (!u.startsWith('0000fff0')) throw new Error('fehlt'); return service; },
+      };
+    };
+    return { requestDevice: async (o) => { if (o.optionalServices.some((s) => typeof s !== 'string')) throw {}; return device; } };
+  };
+  const useBluetooth = (b) => Object.defineProperty(navigator, 'bluetooth', { value: b, configurable: true });
+  for (const listAll of [true, false]) {
+    useBluetooth(fakeBluetooth(listAll));
+    const ble = new Elm(await OBD.connectBle(() => {}));
+    await ble.init();
+    eq('Bluetooth: Fehlercodes lesen' + (listAll ? '' : ', Kanäle einzeln gesucht'), await ble.dtcs(3), ['P0299', 'P0171']);
+    ble.close();
+  }
+  const refuse = async (reason) => {
+    useBluetooth({ requestDevice: async () => { throw reason; } });
+    return OBD.connectBle(() => {}).catch((e) => [e.message, e.noDevice]);
+  };
+  eq('Fehler ohne Text', await refuse({}), ['Die Geräteliste konnte nicht geöffnet werden: keine Angabe vom Browser', true]);
+  eq('Liste geschlossen', await refuse(new DOMException('x', 'NotFoundError')), ['Es wurde kein Adapter ausgewählt.', true]);
+
   lines.push('', failed ? `${failed} FEHLGESCHLAGEN` : 'Alle Tests bestanden');
   document.getElementById('out').textContent = lines.join('\n');
 })();

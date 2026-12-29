@@ -264,8 +264,13 @@
 
   // ---------- Bluetooth Low Energy ----------
 
+  // Immer die volle Schreibweise: Bluefy verweigert die ganze Gerätesuche bei Kurzformen wie 0xfff0.
   const SERVICES = [
-    0xfff0, 0xffe0, 0x18f0, 0xae00, 0xae30,
+    '0000fff0-0000-1000-8000-00805f9b34fb',
+    '0000ffe0-0000-1000-8000-00805f9b34fb',
+    '000018f0-0000-1000-8000-00805f9b34fb',
+    '0000ae00-0000-1000-8000-00805f9b34fb',
+    '0000ae30-0000-1000-8000-00805f9b34fb',
     'e7810a71-73ae-499d-8c15-faa9aef0c3f2',
     '49535343-fe7d-4ae5-8fa9-9fafd205e455',
     '6e400001-b5a3-f393-e0a9-e50e24dcca9e',
@@ -317,13 +322,45 @@
     });
   }
 
+  // Manche Browser melden Fehler ohne Text oder nur als Zeichenkette.
+  function errorText(e) {
+    if (typeof e === 'string' && e) return e;
+    return (e && (e.message || e.name)) || 'keine Angabe vom Browser';
+  }
+
+  async function findServices(server) {
+    try {
+      const all = await server.getPrimaryServices();
+      if (all.length) return all;
+    } catch (e) { /* dann einzeln fragen */ }
+    const found = [];
+    for (const uuid of SERVICES) {
+      try { found.push(await server.getPrimaryService(uuid)); } catch (e) { /* hat der Adapter nicht */ }
+    }
+    return found;
+  }
+
   async function connectBle(onStep) {
     if (!navigator.bluetooth) throw new Error('Dieser Browser kann kein Bluetooth.');
-    const device = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: SERVICES });
+    onStep('Adapter in der Liste auswählen …');
+    let device;
+    try {
+      device = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: SERVICES });
+    } catch (e) {
+      const error = new Error(e && e.name === 'NotFoundError'
+        ? 'Es wurde kein Adapter ausgewählt.'
+        : 'Die Geräteliste konnte nicht geöffnet werden: ' + errorText(e));
+      error.noDevice = true;
+      throw error;
+    }
     try {
       onStep('Adapter wird verbunden …');
       const server = await device.gatt.connect();
-      for (const service of await server.getPrimaryServices()) {
+      const services = await findServices(server);
+      if (!services.length) {
+        throw new Error(`„${device.name || 'Gerät ohne Namen'}“ hat keinen bekannten OBD-Kanal. War es der richtige Eintrag in der Liste?`);
+      }
+      for (const service of services) {
         const chars = await service.getCharacteristics();
         const inputs = chars.filter((c) => c.properties.notify || c.properties.indicate);
         const outputs = chars.filter((c) => c.properties.write || c.properties.writeWithoutResponse);
@@ -415,5 +452,5 @@
     }
   }
 
-  root.OBD = { Elm, DemoTransport, connectBle, PIDS, parseMessages, parseDtcs, parseVin, decodeDtc, findError };
+  root.OBD = { Elm, DemoTransport, connectBle, errorText, SERVICES, PIDS, parseMessages, parseDtcs, parseVin, decodeDtc, findError };
 })(window);

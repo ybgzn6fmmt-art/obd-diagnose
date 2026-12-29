@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  const { Elm, DemoTransport, connectBle, PIDS } = window.OBD;
+  const { Elm, DemoTransport, connectBle, errorText, PIDS } = window.OBD;
   const $ = (id) => document.getElementById(id);
   const STORE = 'obd-istwerte';
 
@@ -24,6 +24,13 @@
     $('error').hidden = !message;
   }
 
+  async function showHelp() {
+    $('help').hidden = false;
+    let state = 'unbekannt';
+    try { state = (await navigator.bluetooth.getAvailability()) ? 'bereit' : 'aus oder nicht erlaubt'; } catch (e) { /* bleibt unbekannt */ }
+    $('diag').textContent = `Bluetooth: ${state}. Browser: ${navigator.userAgent}`;
+  }
+
   function show(name) {
     view = name;
     for (const v of ['start', 'codes', 'live', 'car']) $('view-' + v).hidden = v !== name;
@@ -42,10 +49,15 @@
 
   async function connect(getTransport, isDemo) {
     showError('');
+    $('help').hidden = true;
     $('connect').disabled = $('demo').disabled = true;
     let current = null;
+    // Öffnet der Browser die Liste gar nicht, käme sonst nie eine Rückmeldung.
+    const helpTimer = isDemo ? 0 : setTimeout(showHelp, 8000);
     try {
       const transport = await getTransport();
+      clearTimeout(helpTimer);
+      $('help').hidden = true;
       current = new Elm(transport);
       $('state').textContent = 'Auto wird gesucht …';
       await current.init();
@@ -72,9 +84,10 @@
       elm = null;
       if (current) current.close();
       $('state').textContent = 'Nicht verbunden';
-      // NotFoundError: Auswahlfenster wurde ohne Auswahl geschlossen
-      if (e.name !== 'NotFoundError') showError(e.message || 'Verbindung fehlgeschlagen.');
+      showError(errorText(e));
+      if (e && e.noDevice) showHelp();
     } finally {
+      clearTimeout(helpTimer);
       $('connect').disabled = $('demo').disabled = false;
     }
   }

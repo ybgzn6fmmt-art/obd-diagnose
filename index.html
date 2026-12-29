@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="light dark">
 <title>OBD Diagnose</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="style.css?v=2">
 </head>
 <body>
 <header>
@@ -27,6 +27,18 @@
     <p id="error" class="note bad" role="alert" hidden></p>
     <button id="connect" class="main">Verbinden</button>
     <button id="demo">Demo ohne Auto starten</button>
+    <div id="help" hidden>
+      <h3>Adapter nicht in der Liste?</h3>
+      <ul>
+        <li>iPhone-Einstellungen → Apps → Bluefy: Bluetooth muss erlaubt sein.</li>
+        <li>Andere OBD-Apps ganz schließen, auch auf anderen Handys. Ein verbundener Adapter ist für alle anderen unsichtbar.</li>
+        <li>Steht der Adapter in den iPhone-Einstellungen unter Bluetooth, dort „Dieses Gerät ignorieren“ wählen.</li>
+        <li>Adapter abziehen, 10 Sekunden warten, wieder einstecken. Eine Lampe am Adapter sollte leuchten.</li>
+        <li>Auch Einträge ohne Namen ausprobieren.</li>
+      </ul>
+      <p id="diag" class="hint"></p>
+    </div>
+    <p class="hint">Version 2</p>
   </section>
 
   <section id="view-codes" hidden>
@@ -63,8 +75,9 @@
   <button id="ask-no">Abbrechen</button>
 </dialog>
 
-<script src="obd.js"></script>
-<script src="codes.js"></script>
-<script src="app.js"></script>
+<!-- Die Nummer bei jeder Änderung erhöhen, sonst zeigt das Handy die alte Version aus dem Zwischenspeicher. -->
+<script src="obd.js?v=2"></script>
+<script src="codes.js?v=2"></script>
+<script src="app.js?v=2"></script>
 </body>
 </html>
