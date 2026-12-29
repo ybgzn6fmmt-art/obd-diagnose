@@ -17,6 +17,9 @@ Die Dateien `tests*.html` prüfen die Protokoll-Logik.
 
 ## Wenn etwas nicht klappt
 
+Erreicht die App die Steuergeräte nicht, prüft sie Spannung, CAN-Bus und K-Leitung, nennt die vermutliche Ursache und den nächsten Schritt.
+Antwortet wenigstens der Motor, geht es mit „Nur den Motor lesen“ ohne neues Verbinden über Standard-OBD2 weiter.
+
 „Protokoll kopieren“ liefert den Mitschnitt zwischen App, Adapter und Auto. Er kann die Fahrgestellnummer enthalten,
 gehört also nicht ungeprüft in öffentliche Foren oder Issues.
 

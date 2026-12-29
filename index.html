@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="light dark">
 <title>OBD Diagnose</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="style.css?v=3">
+<link rel="stylesheet" href="style.css?v=4">
 </head>
 <body>
 <header>
@@ -20,7 +20,7 @@
     <h2>Mit dem Auto verbinden</h2>
     <ol>
       <li>Adapter in die OBD2-Buchse stecken, meist unter dem Lenkrad.</li>
-      <li>Zündung einschalten. Der Motor kann aus bleiben.</li>
+      <li>Zündung ganz einschalten, bis die Lampen im Kombiinstrument leuchten. Nur das Radio reicht nicht. Der Motor kann aus bleiben.</li>
       <li>Auf Verbinden tippen und den Adapter auswählen, oft „OBDII“, „V-LINK“ oder „IOS-Vlink“.</li>
     </ol>
     <fieldset id="mode">
@@ -35,11 +35,18 @@
       </label>
     </fieldset>
     <p id="nobt" class="note" hidden>Dieser Browser kann kein Bluetooth. Öffne diese Seite auf dem iPhone in der kostenlosen App „Bluefy“. Die Demo läuft auch hier.</p>
-    <p id="error" class="note bad" role="alert" hidden></p>
-    <div id="faillog" hidden>
-      <button class="copy-log">Protokoll kopieren</button>
-      <p class="hint">Das Protokoll zeigt, was Adapter und Auto geantwortet haben. Es kann deine Fahrgestellnummer enthalten.</p>
-      <p id="other-mode" class="hint">Du kannst auch „Anderes Auto“ auswählen. Damit liest die App nur den Motor über Standard-OBD2.</p>
+    <div id="error" class="note" role="alert" hidden>
+      <h3 id="error-title"></h3>
+      <p id="error-text"></p>
+      <ul id="error-steps"></ul>
+      <div id="engine-box" hidden>
+        <button id="engine-only" class="main">Nur den Motor lesen</button>
+        <p class="hint">Fehlercodes und Istwerte des Motors über Standard-OBD2. Airbag, ABS und die übrigen Steuergeräte sind nicht dabei.</p>
+      </div>
+      <div id="faillog" hidden>
+        <button class="copy-log">Protokoll kopieren</button>
+        <p class="hint">Das Protokoll zeigt, was Adapter und Auto geantwortet haben. Es kann deine Fahrgestellnummer enthalten. Ein Foto vom Fahrzeugschein ist nicht nötig, darauf stehen Name, Adresse und Kennzeichen.</p>
+      </div>
     </div>
     <button id="connect" class="main">Verbinden</button>
     <button id="demo">Demo ohne Auto starten</button>
@@ -55,7 +62,7 @@
       </ul>
       <p id="diag" class="hint"></p>
     </div>
-    <p class="hint">Version 3</p>
+    <p class="hint">Version 4</p>
   </section>
 
   <!-- Standard-OBD2 -->
@@ -150,11 +157,11 @@
 </dialog>
 
 <!-- Die Nummer bei jeder Änderung erhöhen, sonst zeigt das Handy die alte Version aus dem Zwischenspeicher. -->
-<script src="obd.js?v=3"></script>
-<script src="codes.js?v=3"></script>
-<script src="vwdata.js?v=3"></script>
-<script src="vw.js?v=3"></script>
-<script src="vwsim.js?v=3"></script>
-<script src="app.js?v=3"></script>
+<script src="obd.js?v=4"></script>
+<script src="codes.js?v=4"></script>
+<script src="vwdata.js?v=4"></script>
+<script src="vw.js?v=4"></script>
+<script src="vwsim.js?v=4"></script>
+<script src="app.js?v=4"></script>
 </body>
 </html>

@@ -26,6 +26,13 @@
     return { sim, elm, bus: new VwBus(elm, sim.clock) };
   };
   // Vergleicht mit dem, was wirklich im Simulator gespeichert ist
+  const judge = (sim, m, res) => {
+    const real = sim.modules.find((x) => x.addr === m.address);
+    if (!real || !res.codes) return 'unread';
+    const same = JSON.stringify(res.codes.map((c) => [c.code, c.status])) === JSON.stringify(real.dtcs);
+    const ident = real.noIdent || !res.part || (res.part === real.part && res.component === real.text);
+    return same && ident ? 'right' : 'wrong';
+  };
   const readAll = async ({ sim, bus }) => {
     await bus.start();
     const list = await bus.modules();
@@ -33,17 +40,22 @@
     for (const m of list) {
       const real = sim.modules.find((x) => x.addr === m.address);
       const res = await bus.readModule(m);
-      if (!real || !res.codes) { n.unread++; if (real || !res.error) n.lost = (n.lost || 0) + 1; continue; }
-      const same = JSON.stringify(res.codes.map((c) => [c.code, c.status])) === JSON.stringify(real.dtcs);
-      const ident = real.noIdent || !res.part || (res.part === real.part && res.component === real.text);
-      if (same && ident) n.right++; else n.wrong++;
+      n[judge(sim, m, res)]++;
+      if ((!real || !res.codes) && (real || !res.error)) n.lost = (n.lost || 0) + 1;
     }
     return n;
   };
   const text = (n) => JSON.stringify(n);
   const count = new GolfSim({ virtual: true }).modules.length;
 
-  try {
+  // Zeitgrenze in echter Zeit, damit eine hängende Prüfung die übrigen nicht aufhält
+  const limited = (promise, ms) => {
+    let timer;
+    const over = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`Zeitgrenze von ${ms} ms überschritten`)), ms); });
+    return Promise.race([promise, over]).finally(() => clearTimeout(timer));
+  };
+
+  const base = async () => {
     let car = await open();
     let n = await readAll(car);
     check('Alle Steuergeräte gelesen', n.right === count && !n.wrong && !n.lost, text(n));
@@ -118,9 +130,248 @@
     eq('Code des Motors', VWDATA.describe(1, 0x0299).code, 'P0299');
     eq('Code des Airbags', VWDATA.describe(0x15, 588).code, '00588');
     eq('Fehler sporadisch und vorhanden', [VWDATA.faultType(0x24).sporadic, VWDATA.faultType(0x64).sporadic], [true, false]);
-  } catch (e) {
-    check('Testlauf', false, e.stack || e);
+  };
+  try { await limited(base(), 30000); } catch (e) { check('Testlauf', false, e.stack || e); }
+
+  // ---------- Adapter, die sich aufhängen ----------
+
+  // Jede Prüfung liefert nichts, wenn alles stimmt, sonst eine Beschreibung.
+  const tests = [];
+  const test = (name, run) => tests.push({ name, run });
+  const all = (...problems) => problems.filter(Boolean).join('; ');
+  const same = (what, got, want) => (JSON.stringify(got) === JSON.stringify(want) ? '' : `${what} ${JSON.stringify(got)} statt ${JSON.stringify(want)}`);
+  const must = (what, ok) => (ok ? '' : what);
+  const caught = (p) => p.then(() => ({ message: 'kein Fehler' }), (e) => e);
+  const complete = (n) => must('Steuergeräte ' + text(n), n.right === count && !n.wrong && !n.lost);
+  const didHang = ({ sim }) => all(must('Der Simulator hat sich nicht aufgehängt', sim.stats.hangs > 0), must('Der Adapter wurde nicht geweckt', sim.stats.woken > 0));
+  const isKind = (e, ...kinds) => must(`Fehlerart ${e.kind} (${e.message}) statt ${kinds.join(' oder ')}`, kinds.includes(e.kind));
+  const AIRBAG = { number: 0x15, address: 0x05 };
+  const CLUSTER = { number: 0x17, address: 0x07 };
+  const ENGINE = { number: 0x01, address: 0x01 };
+  // Motorwerte über genormtes OBD2. Alte Einstellungen für den CAN-Bus dürfen hier nicht mehr wirken.
+  const engineReadable = async ({ elm }, protocol) => {
+    const pids = await elm.supportedPids();
+    return all(same('Protokoll', elm.protocol, protocol), same('Fehlercodes', await elm.dtcs(3), ['P0299']),
+      same('Fahrgestellnummer', await elm.vin(), 'WVWZZZ1KDEMO00001'), must('Keine Drehzahl', pids.has(0x0c) && (await elm.value(OBD.PIDS[0])) > 700));
+  };
+
+  // Lässt eine einzelne Anfrage hängen, unabhängig von den Optionen des Simulators.
+  // sent: Die Anfrage ging noch ans Auto, nur der Adapter meldet sich nicht mehr.
+  const holdOne = (sim, { nth, sent = false, wake = 'char' }) => {
+    const state = { armed: false, seen: 0, held: 0, stuck: false };
+    const [request, deliver, input] = ['_request', '_deliver', '_input'].map((k) => sim[k].bind(sim));
+    let hold = false;
+    sim._request = (cmd, t, ...rest) => {
+      if (!state.armed || state.held || ++state.seen !== nth) return request(cmd, t, ...rest);
+      hold = true;
+      state.held++;
+      return sent ? request(cmd, t, ...rest) : { text: '', done: t + 1 };
+    };
+    sim._deliver = (...args) => {
+      if (!hold) return deliver(...args);
+      hold = false;
+      state.stuck = true;
+      sim.job = { dead: false };
+      sim.virtualNow += 6000; // so lange wartet die App, inzwischen schließt das Steuergerät den Kanal
+    };
+    sim._input = (chars) => {
+      if (state.stuck) {
+        if (wake === 'reset') {
+          if (!/ATZ/i.test(chars)) return;
+          sim.job = null;
+          sim.input = '';
+        }
+        state.stuck = false;
+      }
+      input(chars);
+    };
+    return state;
+  };
+  const wasHeld = (hold) => all(must('Es hing gar nichts', hold.held === 1), must('Der Adapter wurde nicht geweckt', !hold.stuck));
+
+  for (const wake of ['char', 'reset']) {
+    const how = wake === 'char' ? 'ein Zeichen weckt ihn' : 'nur ATZ weckt ihn';
+
+    for (const [hang, what] of [['count', 'am Antwortzähler'], ['v1', 'an ATV1']]) {
+      test(`Adapter hängt ${what}, ${how}: alles gelesen`, async (start) => {
+        const car = await start({ hang, wake });
+        const steps = [];
+        const n = await (async () => { await car.bus.start((t) => steps.push(t)); return readAll(car); })();
+        return all(didHang(car), complete(n), must('Keine Schritte gemeldet', steps.length && steps.every((t) => typeof t === 'string' && t)), must('Verbindung ist zu', !car.elm.closed));
+      });
+    }
+
+    test(`Adapter hängt bei jeder CAN-Nachricht, ${how}: Motor über die K-Leitung`, async (start) => {
+      const car = await start({ hang: 'can', wake });
+      const e = await caught(car.bus.start());
+      const found = await car.elm.diagnose(() => {});
+      return all(didHang(car), isKind(e, 'adapter'), same('Diagnose CAN', found.can, 'hang'), same('Diagnose K-Leitung', found.kline, 'ok'),
+        same('Spannung', found.voltage, 12.4), await engineReadable(car, '4'));
+    });
+
+    test(`Adapter hängt bei jeder CAN-Nachricht, ${how}: Modus „Anderes Auto“`, async (start) => {
+      const car = await start({ hang: 'can', wake });
+      await car.elm.connectObd();
+      return engineReadable(car, '4');
+    });
+
+    test(`Einzelner Befehl hängt, ${how}: Fehler, dann geht es weiter`, async (start) => {
+      const car = await start();
+      const hold = holdOne(car.sim, { nth: 1, wake });
+      hold.armed = true;
+      const e = await caught(car.elm.send('0100'));
+      const reply = await car.elm.send('ATRV');
+      const { echo, linefeed, spaces, headers } = car.sim;
+      return all(wasHeld(hold), must(`Fehler ohne Kennzeichen hang: ${e.message}`, e.hang === true), must('Verbindung ist zu', !car.elm.closed && !car.sim.closed),
+        must('Falsche Antwort auf ATRV: ' + reply.trim(), /^\s*12\.4V\s*$/.test(reply)), same('Grundeinstellung', { echo, linefeed, spaces, headers }, { echo: false, linefeed: false, spaces: false, headers: true }));
+    });
+
+    test(`Hänger mitten im Lesen, ${how}: nichts Falsches, danach wieder alles lesbar`, async (start) => {
+      const problems = [];
+      await Promise.all([1, 2, 3, 4, 5, 6, 7, 8].flatMap((nth) => [false, true].map(async (sent) => {
+        const where = `Anfrage ${nth}${sent ? ', schon gesendet' : ''}: `;
+        const car = await start();
+        const hold = holdOne(car.sim, { nth, sent, wake });
+        await car.bus.start();
+        await car.bus.modules();
+        hold.armed = true;
+        const hit = await car.bus.readModule(AIRBAG).catch((e) => ({ codes: null, error: e.message }));
+        hold.armed = false;
+        const next = await car.bus.readModule(CLUSTER);
+        const again = await car.bus.readModule(AIRBAG);
+        const problem = all(wasHeld(hold), must('falsche Daten', judge(car.sim, AIRBAG, hit) !== 'wrong'),
+          must('nicht lesbar, aber ohne Begründung', hit.codes || hit.error), must('nächstes Gerät: ' + (next.error || 'falsch'), judge(car.sim, CLUSTER, next) === 'right'),
+          must('erneut gelesen: ' + (again.error || 'falsch'), judge(car.sim, AIRBAG, again) === 'right'));
+        if (problem) problems.push(where + problem);
+      })));
+      return problems.join(' | ');
+    });
   }
+
+  test('Hänger bei laufenden Messwerten: nichts Falsches, danach weiter', async (start) => {
+    const problems = [];
+    await Promise.all([1, 2, 3, 4].flatMap((nth) => [false, true].map(async (sent) => {
+      const car = await start();
+      const hold = holdOne(car.sim, { nth, sent });
+      const ids = async () => (await car.bus.readBlock(ENGINE, 1)).map((f) => f.id);
+      await car.bus.start();
+      await ids();
+      hold.armed = true;
+      const hit = [];
+      for (let i = 0; i < 4 && !hold.held; i++) hit.push(await ids().catch(() => null));
+      const problem = all(wasHeld(hold), ...hit.filter(Boolean).map((x) => same('Felder', x, [1, 39, 30, 26])), same('Danach', await ids(), [1, 39, 30, 26]));
+      if (problem) problems.push(`Anfrage ${nth}${sent ? ', schon gesendet' : ''}: ${problem}`);
+    })));
+    return problems.join(' | ');
+  });
+
+  test('Hänger bei der automatischen Protokollsuche: die übrigen werden trotzdem probiert', async (start) => {
+    const car = await start();
+    const hold = holdOne(car.sim, { nth: 1 });
+    hold.armed = true;
+    await car.elm.connectObd();
+    return all(wasHeld(hold), await engineReadable(car, '4'));
+  });
+
+  test('Niemand am Bus bestätigt, Adapter hängt: als solches erkannt', async (start) => {
+    const car = await start({ hang: 'noack', ignition: false });
+    const e = await caught(car.bus.start());
+    const found = await car.elm.diagnose(() => {});
+    return all(didHang(car), isKind(e, 'adapter', 'bus'), must('Diagnose ' + text(found), ['error', 'silent', 'hang'].includes(found.can) && ['error', 'silent', 'hang'].includes(found.kline)));
+  });
+
+  test('Derselbe Adapter mit Zündung: alles gelesen', async (start) => {
+    const car = await start({ hang: 'noack' });
+    return all(complete(await readAll(car)), same('Hänger', car.sim.stats.hangs, 0));
+  });
+
+  test('Adapter lässt sich nicht wecken: sauber getrennt, nichts bleibt offen', async (start) => {
+    const car = await start({ hang: 'can', wake: 'never' });
+    const reasons = [];
+    car.elm.onclose = (reason) => reasons.push(reason);
+    // Alle drei stehen gleichzeitig an und müssen zu einem Ende kommen.
+    const [started, module, block] = await limited(Promise.all([car.bus.start(), car.bus.readModule(ENGINE), car.bus.readBlock(ENGINE, 1)].map(caught)), 3000);
+    const later = await limited(Promise.all([car.elm.send('ATI'), car.bus.start(), car.bus.readModule(ENGINE), car.elm.diagnose(() => {})].map(caught)), 2000);
+    return all(must('Der Simulator hat sich nicht aufgehängt', car.sim.stats.hangs > 0), must('Meldung: ' + started.message, /^Der Adapter antwortet nicht mehr/.test(started.message)),
+      must('Verbindung ist noch offen', car.elm.closed && car.sim.closed), must('Abbruch gemeldet: ' + text(reasons), reasons.length === 1 && /^Der Adapter antwortet nicht mehr/.test(reasons[0])),
+      must('Auslesen ohne Fehler beendet', module instanceof Error && block instanceof Error), must('Nach dem Trennen noch Erfolg gemeldet', later.every((x) => x instanceof Error)));
+  });
+
+  test('Antwort ohne Prompt steht im Protokoll', async (start) => {
+    const car = await start({ hang: 'count', partial: true });
+    const n = await readAll(car);
+    return all(didHang(car), must('Kein empfangener Text im Protokoll', /^[\d.]+ ~ .*bis dahin: *\S/m.test(car.elm.logText())), complete(n));
+  });
+
+  test('Eigene Zeile im Protokoll', async (start) => {
+    const car = await start();
+    car.elm.note('Probe 123');
+    return must('Zeile fehlt', /^[\d.]+ .*Probe 123$/m.test(car.elm.logText()));
+  });
+
+  for (const [name, options, kind] of [
+    ['Zündung aus', { ignition: false }, 'bus'], ['kein VW', { vw: false }, 'silent'], ['Bluetooth zu langsam', { latency: 70 }, 'slow'],
+  ]) test(`Fehlerart ohne Hänger: ${name}`, async (start) => isKind(await caught((await start(options)).bus.start()), kind));
+
+  test('Diagnose: CAN stumm, K-Leitung antwortet', async (start) => {
+    const car = await start();
+    const steps = [];
+    const found = await car.elm.diagnose((t) => steps.push(t));
+    return all(same('Diagnose', found, { voltage: 12.4, can: 'silent', kline: 'ok' }), must('Keine Schritte gemeldet', steps.length && steps.every((t) => typeof t === 'string' && t)), await engineReadable(car, '4'));
+  });
+  test('Diagnose: K-Leitung mit schnellem Start', async (start) => {
+    const car = await start({ kline: 'fast' });
+    return all(same('K-Leitung', (await car.elm.diagnose(() => {})).kline, 'ok'), await engineReadable(car, '5'));
+  });
+  test('Diagnose: Standard-OBD2 über CAN', async (start) => {
+    const car = await start({ kline: 'none', obdCan: true });
+    const found = await car.elm.diagnose(() => {});
+    return all(same('CAN', found.can, 'ok'), must('K-Leitung ' + found.kline, ['error', 'silent'].includes(found.kline)), await engineReadable(car, '6'));
+  });
+  test('Diagnose: gar keine Antwort', async (start) => {
+    const found = await (await start({ kline: 'none', ignition: false })).elm.diagnose(() => {});
+    return all(same('CAN', found.can, 'error'), must('K-Leitung ' + found.kline, ['error', 'silent'].includes(found.kline)));
+  });
+
+  // Nach dem VW-Teil sind Kopf, Filter und Format für den CAN-Bus verstellt.
+  for (const [name, options, protocol] of [
+    ['K-Leitung, langsamer Start', {}, '4'], ['K-Leitung, schneller Start', { kline: 'fast' }, '5'], ['CAN', { kline: 'none', obdCan: true }, '6'],
+    ['K-Leitung, Adapter ohne ATV1', { atv1: false }, '4'], ['CAN, Adapter ohne ATV1', { atv1: false, kline: 'none', obdCan: true }, '6'],
+  ]) {
+    for (const [way, change] of [['Verbinden', (elm) => elm.connectObd()], ['Diagnose', (elm) => elm.diagnose(() => {})]]) {
+      test(`Umstieg vom VW-Protokoll auf Standard-OBD2 und zurück (${name}, ${way})`, async (start) => {
+        const car = await start(options);
+        await car.bus.start();
+        await car.bus.readBlock(ENGINE, 1); // Kanal bleibt offen
+        await change(car.elm);
+        const engine = await engineReadable(car, protocol);
+        return all(engine, complete(await readAll(car)));
+      });
+    }
+  }
+
+  const sims = [];
+  const results = [];
+  const runOne = async (i) => {
+    const mine = [];
+    const start = async (options, change) => {
+      const sim = new GolfSim({ virtual: true, many: true, ...options });
+      sims.push([tests[i].name, sim]);
+      if (change) change(sim);
+      const elm = new Elm(sim);
+      elm.timeScale = 0.03;
+      mine.push(elm);
+      await elm.reset();
+      return { sim, elm, bus: new VwBus(elm, sim.clock) };
+    };
+    try { results[i] = await limited(tests[i].run(start), 8000); } catch (e) { results[i] = e.message || String(e); }
+    for (const elm of mine) { try { elm.close(); } catch (e) { /* schon zu */ } }
+  };
+  let turn = 0;
+  await Promise.all(Array.from({ length: 6 }, async () => { while (turn < tests.length) await runOne(turn++); }));
+  tests.forEach(({ name }, i) => check(name, !results[i], results[i]));
+  eq('Auch nach Hängern nichts Veränderndes gesendet', sims.filter(([, s]) => s.forbidden.length).map(([name, s]) => [name, s.forbidden]), []);
+
   lines.push('', failed ? `${failed} FEHLGESCHLAGEN` : 'Alle Tests bestanden');
   show();
 })();

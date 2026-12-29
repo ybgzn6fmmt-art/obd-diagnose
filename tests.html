@@ -50,7 +50,8 @@
   eq('Demo: danach leer', await car.dtcs(3), []);
 
   const dead = new Elm({ write: async () => {}, close() {} });
-  eq('Stummer Adapter', await dead.send('ATZ', 50).catch((e) => e.message), 'Der Adapter antwortet nicht.');
+  dead.timeScale = 0.03;
+  eq('Stummer Adapter', /^Der Adapter antwortet nicht mehr/.test(await dead.send('ATZ').catch((e) => e.message)), true);
   eq('Danach getrennt', dead.closed, true);
 
   // Nachgebauter Bluetooth-Adapter, der sich so streng verhält wie Bluefy

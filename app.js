@@ -9,9 +9,11 @@
   const ENGINE = 0x01;
   const GEARBOX = 0x02;
   const AIRBAG = 0x15;
+  const VERSION = 4;
 
   let elm = null;
   let connecting = null; // Adapter, mit dem gerade erst das Auto gesucht wird
+  let held = null; // verbunden, aber der VW-Modus klappt nicht: die Karte mit der Ursache ist offen
   let aborted = false; // Suche vom Nutzer abgebrochen
   let logSource = null; // bleibt nach dem Trennen erhalten, damit das Protokoll kopierbar ist
   let demo = false;
@@ -28,10 +30,19 @@
   const remember = (key, value) => { try { localStorage.setItem(key, value); } catch (e) { /* nur nicht gemerkt */ } };
   const recall = (key) => { try { return localStorage.getItem(key); } catch (e) { return null; } };
 
-  function showError(message) {
-    $('error').textContent = message || '';
-    $('error').hidden = !message;
-    $('faillog').hidden = true;
+  // card: { title, text, steps, engine: Motor lesbar, log: Protokoll anbieten, calm: noch kein Fehler }
+  function showError(card) {
+    $('error').hidden = !card;
+    const { title = '', text = '', steps = [], engine = false, log = false, calm = false } = card || {};
+    $('error-title').textContent = title;
+    $('error-title').hidden = !title;
+    $('error-text').textContent = text;
+    $('error-text').classList.toggle('bad', !title && !calm);
+    $('error-steps').replaceChildren(...steps.map((s) => el('li', s)));
+    $('error-steps').hidden = !steps.length;
+    $('engine-box').hidden = !engine;
+    $('faillog').hidden = !log;
+    if (card && !calm) $('error').scrollIntoView({ block: 'nearest' });
   }
 
   async function showHelp() {
@@ -79,77 +90,140 @@
   function logText() {
     let text = '';
     try { text = logSource ? logSource.logText() : ''; } catch (e) { text = errorText(e); }
-    return `OBD Diagnose, Version 3${demo ? ', Demo mit erfundenen Werten' : ''}\n${text || 'Noch nichts aufgezeichnet.'}`;
+    return `OBD Diagnose, Version ${VERSION}${demo ? ', Demo mit erfundenen Werten' : ''}\n${text || 'Noch nichts aufgezeichnet.'}`;
   }
 
   // ---------- Verbinden ----------
 
+  const setState = (text) => { $('state').textContent = text; };
+
+  function buttons(working) {
+    $('connect').disabled = working || !navigator.bluetooth;
+    $('connect').textContent = held ? 'Erneut versuchen' : 'Verbinden';
+    $('demo').disabled = $('mode').disabled = $('engine-only').disabled = working;
+    $('disconnect').textContent = working ? 'Abbrechen' : 'Trennen';
+    $('disconnect').hidden = !(connecting || elm || held);
+  }
+
+  // Ab hier ist der Adapter verbunden und die Suche nach dem Auto läuft, abbrechbar.
+  function begin(car) {
+    held = null;
+    car.onclose = null;
+    connecting = logSource = car;
+    aborted = false;
+    buttons(true);
+    window.scrollTo(0, 0);
+  }
+
+  // Das Auto wurde nicht vollständig erreicht, der Adapter bleibt aber für einen neuen Versuch verbunden.
+  function hold(car) {
+    connecting = null;
+    held = car;
+    car.onclose = () => {
+      held = null;
+      setState('Nicht verbunden');
+      $('engine-box').hidden = true;
+      buttons(false);
+    };
+  }
+
+  function ready(car) {
+    if (car.closed) throw new Error(LOST);
+    connecting = null;
+    elm = car;
+    elm.onclose = lostConnection;
+    showError(null);
+    setState(demo ? 'Demo mit erfundenen Werten' : 'Verbunden');
+  }
+
   async function connect(getTransport, isDemo) {
-    showError('');
+    if (held && demo !== isDemo) held.close();
+    let car = held;
+    mode = $('mode').querySelector('input:checked').value;
+    showError(null);
     $('help').hidden = true;
-    $('connect').disabled = $('demo').disabled = $('mode').disabled = true;
-    const setState = (text) => { $('state').textContent = text; };
-    let current = null;
+    buttons(true);
     // Öffnet der Browser die Liste gar nicht, käme sonst nie eine Rückmeldung.
-    const helpTimer = isDemo ? 0 : setTimeout(showHelp, 8000);
+    const helpTimer = isDemo || car ? 0 : setTimeout(showHelp, 8000);
     try {
-      const transport = await getTransport();
+      if (!car) car = new Elm(await getTransport());
       clearTimeout(helpTimer);
       $('help').hidden = true;
-      current = new Elm(transport);
-      connecting = logSource = current;
-      aborted = false;
       demo = isDemo;
-      $('disconnect').textContent = 'Abbrechen';
-      $('disconnect').hidden = false;
+      begin(car);
       setState('Adapter wird vorbereitet …');
-      await current.reset();
+      await car.reset();
       setState('Auto wird gesucht …');
-      let newBus = null;
-      if (mode === 'vw') {
-        newBus = new window.VW.VwBus(current);
-        await newBus.start();
-      } else {
-        await current.connectObd(setState);
-        const supported = await current.supportedPids();
-        available = PIDS.filter((p) => supported.has(p.pid));
-      }
-      if (current.closed) throw new Error('Verbindung zum Adapter getrennt.');
-      connecting = null;
-      elm = current;
-      elm.onclose = lostConnection;
-      setState(demo ? 'Demo mit erfundenen Werten' : 'Verbunden');
-      if (mode === 'vw') {
-        bus = newBus;
-        chain = Promise.resolve();
-        resetModules();
-        show('modules');
-      } else {
-        loadChoice();
-        history = {};
-        buildPicker();
-        buildTiles();
-        show('codes');
-        readCodes();
+      if (mode === 'vw') await enterVw(car);
+      else {
+        await car.connectObd(setState);
+        await enterObd(car);
       }
     } catch (e) {
-      const cancelled = current && aborted;
-      connecting = elm = bus = null;
-      if (current) current.close();
-      setState('Nicht verbunden');
-      showError(cancelled ? '' : errorText(e));
-      if (current && !cancelled) {
-        $('faillog').hidden = false;
-        $('other-mode').hidden = mode !== 'vw';
-      }
-      if (e && e.noDevice) showHelp();
+      failed(car, e);
     } finally {
       clearTimeout(helpTimer);
-      $('disconnect').textContent = 'Trennen';
-      $('disconnect').hidden = !elm;
-      $('connect').disabled = !navigator.bluetooth;
-      $('demo').disabled = $('mode').disabled = false;
+      buttons(false);
     }
+  }
+
+  async function enterVw(car) {
+    const newBus = new window.VW.VwBus(car);
+    try {
+      await newBus.start(setState);
+    } catch (e) {
+      if (car.closed) throw e;
+      await explain(car, e);
+      return;
+    }
+    ready(car);
+    bus = newBus;
+    chain = Promise.resolve();
+    resetModules();
+    show('modules');
+  }
+
+  async function enterObd(car) {
+    const supported = await car.supportedPids();
+    ready(car);
+    available = PIDS.filter((p) => supported.has(p.pid));
+    loadChoice();
+    history = {};
+    buildPicker();
+    buildTiles();
+    show('codes');
+    readCodes();
+  }
+
+  // Ohne neues Verbinden vom VW-Modus zum Motor. Die gemerkte Auswahl auf der Startseite bleibt.
+  async function engineOnly() {
+    const car = held;
+    if (!car) return;
+    mode = 'obd';
+    begin(car);
+    setState('Motor wird gelesen …');
+    try {
+      await enterObd(car);
+    } catch (e) {
+      if (car.closed) failed(car, e);
+      else {
+        hold(car);
+        setState('Adapter verbunden, Motor antwortet nicht');
+        showError({ title: 'Der Motor antwortet gerade nicht', text: errorText(e), steps: [IGNITION, 'Tippe dann noch einmal auf „Nur den Motor lesen“.'], engine: true, log: true });
+      }
+    } finally {
+      buttons(false);
+    }
+  }
+
+  function failed(car, e) {
+    const cancelled = car && aborted;
+    const gone = car && car.closed;
+    connecting = elm = bus = null;
+    if (car) car.close();
+    setState('Nicht verbunden');
+    showError(cancelled ? null : { text: errorText(e), steps: gone ? RESTART : [], log: !!car });
+    if (e && e.noDevice) showHelp();
   }
 
   function lostConnection(reason) {
@@ -157,21 +231,109 @@
     bus = null;
     scan = null;
     scanUi(false);
-    $('state').textContent = 'Nicht verbunden';
+    setState('Nicht verbunden');
     for (const d of document.querySelectorAll('dialog[open]')) d.close();
     show('start');
-    showError(reason);
-    $('faillog').hidden = false;
-    $('other-mode').hidden = true;
+    showError({ text: reason, log: true });
+    buttons(false);
   }
 
   function disconnect() {
-    const car = connecting || elm;
+    const car = connecting || elm || held;
     if (!car) return;
+    const keepCard = car === held; // Ursache und Protokoll bleiben lesbar
     aborted = !!connecting;
     connecting = null;
     car.close();
-    showError('');
+    if (!keepCard) showError(null);
+  }
+
+  // ---------- Ursache suchen, wenn der VW-Modus nicht klappt ----------
+
+  const LOST = 'Verbindung zum Adapter getrennt.';
+  const IGNITION = 'Schalte die Zündung ganz ein, bis die Lampen im Kombiinstrument leuchten. Nur das Radio reicht nicht. Der Motor kann aus bleiben.';
+  const PLUG = 'Drück den Adapter fest in die Buchse.';
+  const RETRY = 'Tippe auf „Erneut versuchen“.';
+  const SEND_LOG = 'Klappt es wieder nicht, kopiere das Protokoll. Darin steht, wo es hängt.';
+  const RESTART = ['Zieh den Adapter ab, warte 10 Sekunden und steck ihn wieder fest ein.', IGNITION, 'Tippe auf „Verbinden“.'];
+
+  async function explain(car, problem) {
+    setState('Ich prüfe, woran es liegt …');
+    showError({ text: 'Die Steuergeräte sind nicht erreichbar. Ich prüfe, woran es liegt …', calm: true });
+    const check = await car.diagnose(setState);
+    if (car.closed) throw new Error(LOST);
+    const engine = check.can === 'ok' || check.kline === 'ok';
+    const found = verdict(problem.kind, check, engine);
+    car.note(`Prüfung: ${volts(check.voltage)}, CAN ${check.can}, K-Leitung ${check.kline}, Art ${problem.kind || 'unbekannt'}, Meldung: ${errorText(problem)}`);
+    car.note(`Vermutung: ${found.title}`);
+    hold(car);
+    setState(engine ? 'Adapter verbunden, nur Motor erreichbar' : 'Adapter verbunden, Auto antwortet nicht');
+    showError({ ...found, engine, log: true });
+  }
+
+  function verdict(kind, { voltage, can, kline }, engine) {
+    const weak = voltage != null && voltage < 11;
+    const weakStep = weak && engine ? [`Der Adapter misst nur ${volts(voltage)}. Eine schwache Batterie kann die Verbindung stören.`] : [];
+
+    // Zu langsam heißt: Ein Steuergerät hat geantwortet, die Zündung ist also an.
+    if (kind === 'slow') {
+      return {
+        title: 'Bluetooth war zu langsam',
+        text: 'Das Auto antwortet. Für das VW-Protokoll muss jede Antwort aber in etwa einer Zehntelsekunde ankommen, und das hat nicht geklappt.',
+        steps: ['Halte das iPhone nah an den Adapter und schließe andere Apps, die Bluetooth nutzen.', RETRY, ...weakStep,
+          'Bleibt es dabei, ist vermutlich der Adapter zu langsam für die übrigen Steuergeräte.'],
+      };
+    }
+    if (engine && (kind === 'adapter' || can === 'hang')) {
+      return {
+        title: 'Dein Adapter kann das VW-Protokoll wohl nicht',
+        text: `Der Motor antwortet, die Zündung ist also an. ${can === 'hang'
+          ? 'Auf dem CAN-Bus, über den die übrigen Steuergeräte laufen, hängt sich der Adapter aber auf.'
+          : 'Sobald die App die übrigen Steuergeräte anspricht, macht der Adapter aber nicht mit.'} Für Airbag, ABS und die anderen brauchst du vermutlich einen anderen Adapter.`,
+        steps: ['Kopiere zuerst das Protokoll und lass es prüfen, bevor du etwas kaufst.', ...weakStep, 'Den Motor kannst du schon jetzt auslesen.'],
+      };
+    }
+    if (engine && (can === 'error' || (kind === 'bus' && can !== 'ok'))) {
+      return {
+        title: 'Auf dem CAN-Bus antwortet niemand',
+        text: 'Der Motor antwortet, die übrigen Steuergeräte sind aber nicht erreichbar. Vermutlich hat der Adapter schlechten Kontakt in der Buchse, oder sein CAN-Teil funktioniert nicht.',
+        steps: [PLUG, RETRY, ...weakStep, SEND_LOG],
+      };
+    }
+    if (engine) {
+      return {
+        title: 'Die übrigen Steuergeräte antworten nicht',
+        text: 'Der Motor antwortet, über das VW-Protokoll meldet sich aber niemand. Vielleicht nutzt dein Auto ein neueres Protokoll, das ist bei Modellen ab etwa 2010 üblich. Es kann auch am Adapter liegen.',
+        steps: ['Prüfe, ob die Lampen im Kombiinstrument leuchten.', RETRY, ...weakStep, SEND_LOG],
+      };
+    }
+    if (weak) {
+      return {
+        title: 'Am Adapter kommt zu wenig Spannung an',
+        text: `Der Adapter misst nur ${volts(voltage)}, normal sind etwa 12 V oder mehr. Vermutlich ist die Batterie schwach, oder der Adapter hat schlechten Kontakt.`,
+        steps: [PLUG, 'Lass die Batterie prüfen oder lade sie.', IGNITION, RETRY],
+      };
+    }
+    if (voltage == null) {
+      return {
+        title: 'Das Auto antwortet nicht',
+        text: 'Auch die Spannung konnte der Adapter nicht messen. Vermutlich sitzt er nicht richtig in der Buchse, oder die Zündung ist aus.',
+        steps: [PLUG, IGNITION, RETRY, SEND_LOG],
+      };
+    }
+    if (voltage >= 13.2) {
+      return {
+        title: 'Das Auto antwortet nicht',
+        text: `Der Adapter misst ${volts(voltage)}, der Motor läuft also vermutlich. Trotzdem antwortet kein Steuergerät. Wahrscheinlich liegt es am Adapter oder am Kontakt in der Buchse.`,
+        steps: ['Zieh den Adapter ab, warte 10 Sekunden und steck ihn wieder fest ein.', 'Verbinde ihn dann neu.', SEND_LOG],
+      };
+    }
+    return {
+      title: 'Das Auto antwortet nicht',
+      text: `Der Adapter hat Strom (${volts(voltage)}), aber kein Steuergerät antwortet. Wahrscheinlich ist die Zündung aus.${can === 'hang' || kline === 'hang'
+        ? ' Der Adapter hat sich dabei aufgehängt, vermutlich weil niemand geantwortet hat.' : ''}`,
+      steps: [IGNITION, PLUG, RETRY, SEND_LOG],
+    };
   }
 
   // ---------- Kacheln mit Verlauf ----------
@@ -696,14 +858,14 @@
 
   for (const radio of $('mode').querySelectorAll('input')) {
     if (recall(STORE_MODE) === radio.value) radio.checked = true;
-    if (radio.checked) mode = radio.value;
-    radio.onchange = () => { mode = radio.value; remember(STORE_MODE, mode); };
+    radio.onchange = () => remember(STORE_MODE, radio.value);
   }
   $('nobt').hidden = !!navigator.bluetooth;
   $('connect').disabled = !navigator.bluetooth;
-  $('connect').onclick = () => connect(() => connectBle((t) => { $('state').textContent = t; }), false);
+  $('connect').onclick = () => connect(() => connectBle(setState), false);
   $('demo').onclick = () => connect(async () => (mode === 'vw' ? new window.GolfSim() : new DemoTransport()), true);
   $('disconnect').onclick = disconnect;
+  $('engine-only').onclick = engineOnly;
   $('reload').onclick = () => readCodes();
   $('clear').onclick = () => $('ask').showModal();
   $('ask-yes').onclick = clearCodes;

@@ -11,11 +11,22 @@
   const PARAMS = [0xa0, 0x0f, 0x8a, 0xff, 0x4a, 0xff];
   const PARAMS_ANSWER = [0xa1, 0x0f, 0x8a, 0xff, 0x4a, 0xff];
   const WAIT = '0C'; // Hörfenster des Adapters, 12 x 4 ms. Länger, und die Bestätigung käme zu spät.
+  const FRAME_TIMEOUT = 2500; // eine gesunde Antwort braucht weit unter einer Sekunde
   const POLLS = 40;
   // Unbestätigte Nachrichten kommen im Abstand von 100 ms dreimal. Bei 150 ms zwischen zwei Nachfragen
   // liegt mindestens eine davon in einem Hörfenster, bei 100 ms könnten alle drei in die Pausen fallen.
   const POLL_EVERY = 150;
   const CLOCK = { now: () => performance.now(), sleep: (ms) => new Promise((r) => setTimeout(r, ms)) };
+
+  // Wege, dem Adapter Nachrichten ohne Auffüllen auf 8 Byte zu entlocken. Der erste ist am schnellsten.
+  // Protokoll B ist der Weg von VAG Blocks, für Adapter, die ATV1 nicht oder nur scheinbar können.
+  // Die Wege ohne Antwortzähler sind für Adapter, die sich an der zusätzlichen Ziffer aufhängen.
+  const WAYS = [
+    { name: 'ATV1 mit Antwortzähler', own: false, count: true },
+    { name: 'ATV1 ohne Antwortzähler', own: false, count: false },
+    { name: 'Protokoll B mit Antwortzähler', own: true, count: true },
+    { name: 'Protokoll B ohne Antwortzähler', own: true, count: false },
+  ];
 
   const hex = (bytes) => bytes.map((b) => b.toString(16).toUpperCase().padStart(2, '0')).join('');
 
@@ -26,7 +37,17 @@
   }
 
   // Störung auf dem Kanal: ein neuer Versuch auf einem frischen Kanal kann helfen.
-  class ChannelError extends Error {}
+  // kind: 'adapter' hängt oder kann den Befehl nicht, 'bus' niemand bestätigt Nachrichten,
+  // 'silent' niemand antwortet, 'slow' Bluetooth zu langsam, 'other' alles Übrige.
+  class ChannelError extends Error {
+    constructor(message, kind = 'other') {
+      super(message);
+      this.kind = kind;
+    }
+  }
+  // Je weiter hinten, desto weiter ist die Verbindung gekommen, desto mehr sagt der Fehler aus.
+  const PROGRESS = ['adapter', 'bus', 'silent', 'slow', 'other'];
+
   // Das Steuergerät hat geantwortet und lehnt ab.
   class RefusedError extends Error {
     constructor(code) {
@@ -72,7 +93,10 @@
       this.sentAt = 0;
       this.header = null;
       this.channel = null;
+      this.way = WAYS[0];
       this.useCount = true;
+      this.countRefused = false; // Adapter lehnt den Antwortzähler mit "?" ab
+      this.dirty = false; // Adapter war hängen geblieben oder anders eingestellt, erst zurücksetzen
       this.careful = new Set(); // Adressen, bei denen schon Teile verloren gingen
       this.bursts = false; // Steuergerät schickt trotz Bitte um Einzelbestätigung mehrere am Stück
       this.queue = Promise.resolve();
@@ -86,51 +110,62 @@
 
     // ---------- Rohe CAN-Nachrichten ----------
 
-    async _at(cmd) { return /OK/i.test(await this.elm.send(cmd)); }
-
-    // variant 0: am Audi Q7 erprobt, dazu ein weiter Filter, der bei Bluetooth Zeit spart.
-    // variant 1: Weg von VAG Blocks, für Adapter, die ATV1 nicht oder nur scheinbar können.
-    async _configure(variant) {
-      this.wide = variant === 0;
-      this.header = this.filter = null;
-      if (variant === 0) {
-        await this._at('ATSP6');
-        if (!(await this._at('ATV1'))) return false;
-      } else if (!(await this._at('ATPBC001')) || !(await this._at('ATSPB'))) {
-        return false;
+    async _command(cmd, timeout) {
+      try {
+        return (await this.elm.send(cmd, timeout)).toUpperCase();
+      } catch (e) {
+        if (!e.hang) throw e;
+        this.dirty = true;
+        this.channel = null;
+        throw new ChannelError('Der Adapter hat sich bei einer Nachricht an das Auto aufgehängt.', 'adapter');
       }
-      await this._at('ATCAF0');
-      await this._at('ATAT0');
-      await this._at('ATST' + WAIT);
-      if (this.wide) this.wide = (await this._at('ATCF200')) && (await this._at('ATCM600'));
-      return true;
     }
 
+    async _at(cmd) { return (await this._command(cmd)).includes('OK'); }
+
+    async _configure(way) {
+      if (this.dirty) await this.elm.reset();
+      this.dirty = false;
+      this.way = way;
+      this.useCount = way.count && !this.countRefused;
+      this.header = this.filter = null;
+      if (way.own) {
+        if (!(await this._at('ATPBC001')) || !(await this._at('ATSPB'))) return false;
+      } else {
+        await this._at('ATSP6');
+        if (!(await this._at('ATV1'))) return false;
+        await this._at('ATCAF0'); // Protokoll B ist mit C0 schon ohne Umformung eingestellt
+      }
+      await this._at('ATAT0');
+      await this._at('ATST' + WAIT);
+      // Ein weiter Filter spart den Filterwechsel zwischen Aufbau und Kanal, also Bluetooth-Zeit.
+      this.wide = !way.own && this.useCount && (await this._at('ATCF200')) && (await this._at('ATCM600'));
+      return true;
+    }
     async _raw(id, bytes, count) {
       if (this.header !== id) {
-        await this.elm.send('ATSH' + id.toString(16).toUpperCase());
+        await this._command('ATSH' + id.toString(16).toUpperCase());
         this.header = id;
       }
       // Ohne Antwortzähler würde jede Wiederholung der Aufbauantwort das Hörfenster verlängern, bis das
       // Steuergerät aufgibt. Dann wird sie ausgefiltert, und erst die Antwort auf A0 zeigt, ob jemand da ist.
       const listen = id === SETUP_ID && this.useCount ? SETUP_ID + bytes[0] : RX_ID;
       if (!(this.wide && this.useCount) && this.filter !== listen) {
-        await this.elm.send('ATCRA' + listen.toString(16).toUpperCase());
+        await this._command('ATCRA' + listen.toString(16).toUpperCase());
         this.filter = listen;
       }
       this.sentAt = this.clock.now();
-      const reply = (await this.elm.send(hex(bytes) + (count && this.useCount ? count : ''))).toUpperCase();
+      const reply = await this._command(hex(bytes) + (count && this.useCount ? count : ''), FRAME_TIMEOUT);
       if (reply.includes('?')) {
         if (count && this.useCount) {
           this.useCount = false;
+          this.countRefused = true;
           return this._raw(id, bytes);
         }
-        throw new ChannelError('Der Adapter versteht einen nötigen Befehl nicht.');
+        throw new ChannelError('Der Adapter versteht einen nötigen Befehl nicht.', 'adapter');
       }
       if (/CAN ERROR|UNABLE TO CONNECT|BUS ERROR|BUS BUSY/.test(reply)) {
-        const e = new ChannelError('Keine Verbindung zum Datenbus. Ist die Zündung an und sitzt der Adapter fest?');
-        e.bus = true;
-        throw e;
+        throw new ChannelError('Keine Verbindung zum Datenbus. Ist die Zündung an und sitzt der Adapter fest?', 'bus');
       }
       return reply.split(/[\r\n]+/).map((l) => l.replace(/[\s\0]/g, ''))
         .filter((l) => /^[0-9A-F]{5,19}$/.test(l) && l.length % 2)
@@ -143,7 +178,8 @@
     async _open(address, tries = 3) {
       if (this.channel && this.channel.address === address) return;
       await this._close();
-      let problem = null;
+      if (this.dirty) await this._configure(this.way);
+      let slow = false;
       for (let i = 0; i < tries; i++) {
         const answer = (await this._raw(SETUP_ID, [address, 0xc0, 0x00, 0x10, 0x00, 0x03, 0x01], 1))[0];
         let tx = USUAL_TX;
@@ -163,12 +199,12 @@
           this.channel = { address, tx, send: 0, receive: 0, session: false, single: careful && !this.bursts };
           return;
         }
-        if (this.useCount) problem = 'Der Verbindungsaufbau hat zu lange gedauert.';
+        slow = this.useCount;
         await this._raw(tx, [0xa8]);
       }
-      const e = new ChannelError(problem || 'Das Steuergerät antwortet nicht.');
-      e.silent = !problem;
-      throw e;
+      throw slow
+        ? new ChannelError('Der Verbindungsaufbau hat zu lange gedauert.', 'slow')
+        : new ChannelError('Das Steuergerät antwortet nicht.', 'silent');
     }
 
     async _close() {
@@ -258,7 +294,8 @@
           }
           return await this._exchange(payload);
         } catch (e) {
-          if (!(e instanceof ChannelError) || this.elm.closed || e.silent || attempt === 2) throw e;
+          if (!(e instanceof ChannelError) || this.elm.closed || e.kind === 'silent') throw e;
+          if (attempt === (e.kind === 'adapter' ? 1 : 2)) throw e; // jeder Hänger kostet mehrere Sekunden
           if (this.channel) this.careful.add(address);
           await this._close();
         }
@@ -282,30 +319,42 @@
 
     // ---------- Für die Oberfläche ----------
 
-    start() {
+    // Probiert die Wege durch, bis ein Steuergerät antwortet. Sonst sagt kind am Fehler, woran es lag.
+    start(onStep = () => {}) {
       return this._exclusive(async () => {
-        let problem = null;
-        for (const variant of [0, 1]) {
-          if (!(await this._configure(variant))) continue;
-          for (const address of [GATEWAY, 0x01]) {
-            try {
-              await this._open(address);
-              await this._close();
-              return;
-            } catch (e) {
-              if (!(e instanceof ChannelError) || this.elm.closed) throw e;
-              if (!problem || e.bus || !e.silent) problem = e;
-              if (e.bus) break;
+        let problem = new ChannelError('Dieser Adapter kann das VW-Protokoll nicht.', 'adapter');
+        let hung = false; // beim vorigen Weg hängen geblieben
+        for (const [i, way] of WAYS.entries()) {
+          if (!way.count && !hung) continue;
+          hung = false;
+          if (i) this.dirty = true;
+          onStep(i ? `Anderer Weg wird probiert, ${i + 1} von ${WAYS.length} …` : 'Steuergeräte werden angesprochen …');
+          this.elm.note(`Weg ${i + 1}: ${way.name}`);
+          try {
+            if (!(await this._configure(way))) continue;
+            for (const address of [GATEWAY, 0x01]) {
+              try {
+                await this._open(address);
+                await this._close();
+                return;
+              } catch (e) {
+                if (!(e instanceof ChannelError) || e.kind === 'adapter' || e.kind === 'bus') throw e;
+                problem = this._further(problem, e);
+              }
             }
+          } catch (e) {
+            if (!(e instanceof ChannelError) || this.elm.closed) throw e;
+            hung = this.dirty;
+            problem = this._further(problem, e);
           }
         }
-        if (!problem) throw new Error('Dieser Adapter kann das VW-Protokoll nicht.');
-        throw new Error(problem.silent
-          ? 'Kein Steuergerät antwortet über das VW-Protokoll. Ist die Zündung an?'
-          : problem.message);
+        if (problem.kind === 'silent') problem.message = 'Kein Steuergerät antwortet über das VW-Protokoll. Ist die Zündung an?';
+        this.dirty = true;
+        throw problem;
       });
     }
 
+    _further(a, b) { return PROGRESS.indexOf(b.kind) >= PROGRESS.indexOf(a.kind) ? b : a; }
     // Liefert null, wenn stopped() die Suche beendet hat.
     modules(onStep = () => {}, stopped = () => false) {
       return this._exclusive(async () => {
@@ -331,7 +380,7 @@
             await this._close();
           } catch (e) {
             if (this.elm.closed || !(e instanceof ChannelError)) throw e;
-            if (e.silent) continue;
+            if (e.kind === 'silent') continue;
           }
           list.push({ number: known[address] || null, address });
         }

@@ -135,6 +135,8 @@
 
   // ---------- ELM327 ----------
 
+  const BASICS = ['ATE0', 'ATL0', 'ATS0', 'ATH1'];
+
   class Elm {
     constructor(transport) {
       this.transport = transport;
@@ -144,6 +146,8 @@
       this.queue = Promise.resolve();
       this.closed = false;
       this.onclose = null;
+      this.fresh = false; // direkt nach reset() ohne weitere Befehle
+      this.timeScale = 1; // Tests verkürzen damit alle Wartezeiten
       this.log = [];
       this.started = Date.now();
       transport.ondata = (text) => this._receive(text);
@@ -176,34 +180,61 @@
       if (this.log.length > 6000) this.log.splice(0, 1000);
     }
 
+    note(text) { this._note('# ' + text); }
+
     logText() { return this.log.join('\n'); }
 
+    // Schickt Zeichen und wartet auf das ">". Liefert null, wenn es ausbleibt.
+    async _ask(text, ms) {
+      if (this.closed) throw new Error('Keine Verbindung zum Adapter.');
+      const show = (reply) => reply.replace(/[\r\n]+/g, ' | ').replace(/\0/g, '').trim();
+      this.buffer = '';
+      this._note('> ' + (text.trim() || 'Leerzeichen'));
+      let timer;
+      try {
+        const reply = await new Promise((resolve, reject) => {
+          this.pending = { resolve, reject };
+          timer = setTimeout(() => resolve(null), ms * this.timeScale);
+          Promise.resolve(this.transport.write(text)).catch(reject);
+        });
+        if (reply !== null) this._note('< ' + show(reply));
+        else this._note(`~ keine Eingabebereitschaft nach ${ms / 1000} s${this.buffer.trim() ? ', bis dahin: ' + show(this.buffer) : ''}`);
+        return reply;
+      } catch (e) {
+        this._note('! ' + errorText(e));
+        throw e;
+      } finally {
+        clearTimeout(timer);
+        this.pending = null;
+      }
+    }
+
+    // Einfache Adapter bleiben bei manchen CAN-Nachrichten hängen. Jedes Zeichen bricht eine laufende Abfrage ab.
+    // Ein Leerzeichen richtet dabei am wenigsten an, ein Zeilenende allein würde den letzten Befehl wiederholen.
+    async _wake() {
+      for (const [text, ms] of [[' ', 1000], ['ATI\r', 1500], ['ATZ\r', 5000]]) {
+        if ((await this._ask(text, ms)) === null) continue;
+        // Kam das erste Zeichen als Abbruch an, wird der Rest noch als eigener Befehl beantwortet.
+        await new Promise((r) => setTimeout(r, 250 * this.timeScale));
+        if (text === 'ATZ\r') for (const cmd of BASICS) await this._ask(cmd + '\r', 2000);
+        return;
+      }
+      const reason = 'Der Adapter antwortet nicht mehr. Zieh ihn kurz ab, steck ihn wieder ein und verbinde neu.';
+      this.close(reason);
+      throw new Error(reason);
+    }
+
     // Immer nur ein Befehl gleichzeitig, sonst bricht der ELM327 den vorigen ab.
+    // Hängt der Adapter, trägt der Fehler hang = true. Die Verbindung bleibt dann benutzbar.
     send(cmd, timeout = 6000) {
       const run = async () => {
-        if (this.closed) throw new Error('Keine Verbindung zum Adapter.');
-        this.buffer = '';
-        this._note('> ' + cmd);
-        let timer;
-        try {
-          const reply = await new Promise((resolve, reject) => {
-            this.pending = { resolve, reject };
-            timer = setTimeout(() => {
-              reject(new Error('Der Adapter antwortet nicht.'));
-              // Eine verspätete Antwort würde sonst dem nächsten Befehl zugeordnet.
-              this.close('Der Adapter antwortet nicht.');
-            }, timeout);
-            Promise.resolve(this.transport.write(cmd + '\r')).catch(reject);
-          });
-          this._note('< ' + reply.replace(/[\r\n]+/g, ' | ').replace(/\0/g, '').trim());
-          return reply;
-        } catch (e) {
-          this._note('! ' + errorText(e));
-          throw e;
-        } finally {
-          clearTimeout(timer);
-          this.pending = null;
-        }
+        this.fresh = false;
+        const reply = await this._ask(cmd + '\r', timeout);
+        if (reply !== null) return reply;
+        await this._wake();
+        const e = new Error('Der Adapter hat sich bei einer Abfrage aufgehängt.');
+        e.hang = true;
+        throw e;
       };
       const result = this.queue.then(run);
       this.queue = result.catch(() => {});
@@ -219,7 +250,42 @@
 
     async reset() {
       await this.send('ATZ', 8000);
-      for (const cmd of ['ATE0', 'ATL0', 'ATS0', 'ATH1']) await this.send(cmd);
+      for (const cmd of BASICS) await this.send(cmd);
+      this.fresh = true;
+    }
+
+    // Fragt ein einzelnes Protokoll nach genormtem OBD2.
+    async _probe(number) {
+      await this.send('ATPC');
+      await this.send('ATSP' + number);
+      let raw;
+      try {
+        raw = await this.send('0100', number === '6' ? 5000 : 15000); // die K-Leitung braucht zum Aufwachen Sekunden
+      } catch (e) {
+        if (!e.hang) throw e;
+        return 'hang';
+      }
+      if (parseMessages(raw, number).some((m) => m.data[0] === 0x41)) {
+        this.protocol = number;
+        return 'ok';
+      }
+      return !findError(raw) && /NO DATA/i.test(raw) ? 'silent' : 'error';
+    }
+
+    // Grenzt ein, warum das Auto nicht antwortet. Bei 'ok' ist Standard-OBD2 danach fertig eingestellt.
+    async diagnose(onStep = () => {}) {
+      onStep('Adapter wird geprüft …');
+      await this.reset();
+      const result = { voltage: await this.voltage(), can: 'silent', kline: 'silent' };
+      onStep('CAN-Bus wird geprüft …');
+      result.can = await this._probe('6');
+      if (result.can === 'ok') return result;
+      onStep('K-Leitung zum Motor wird geprüft …');
+      for (const number of ['4', '5', '3']) {
+        result.kline = await this._probe(number);
+        if (result.kline === 'ok') break;
+      }
+      return result;
     }
 
     // Viele Adapter übersehen bei der automatischen Suche die älteren Protokolle über die K-Leitung,
@@ -229,12 +295,19 @@
         ['0', 'Protokoll wird gesucht'], ['4', 'KWP2000, langsamer Start'], ['5', 'KWP2000, schneller Start'],
         ['3', 'ISO 9141-2'], ['6', 'CAN'],
       ];
+      if (!this.fresh) await this.reset(); // Filter und Kopfdaten vom VW-Protokoll würden stören
       let unreadable = false;
       for (const [number, name] of tries) {
         onStep(`${name} …`);
         await this.send('ATPC');
         await this.send('ATSP' + number);
-        const raw = await this.send('0100', 60000);
+        let raw;
+        try {
+          raw = await this.send('0100', number === '0' ? 45000 : 15000);
+        } catch (e) {
+          if (!e.hang) throw e;
+          continue; // das nächste Protokoll kann trotzdem gehen
+        }
         if (findError(raw) || /NO DATA/i.test(raw)) continue;
         const dpn = (await this.send('ATDPN')).toUpperCase().replace(/[^0-9A-F]/g, '');
         this.protocol = number === '0' ? dpn.slice(-1) || '6' : number;

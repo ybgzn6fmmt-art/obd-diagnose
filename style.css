@@ -35,7 +35,7 @@ button {
 }
 button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
 button:disabled { opacity: .5; }
-#view-start > button, #clear, dialog button, .copy-log, #scan, #scan-stop, #copy-report, #block-retry { display: block; width: 100%; margin-top: 10px; }
+#view-start > button, #engine-only, #clear, dialog button, .copy-log, #scan, #scan-stop, #copy-report, #block-retry { display: block; width: 100%; margin-top: 10px; }
 .main { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .quiet { border: 0; color: var(--accent); min-height: 44px; padding: 8px 0; white-space: nowrap; }
 .danger { color: var(--bad); border-color: currentColor; }
@@ -103,8 +103,15 @@ legend { padding: 0; margin-bottom: 8px; font-weight: 600; }
 #mode b, #mode small { display: block; }
 #mode b { font-weight: 600; }
 #mode small { color: var(--soft); font-size: 15px; }
-#faillog { margin-bottom: 22px; }
-#faillog .hint { margin: 8px 0 0; }
+
+/* Karte mit Ursache und nächstem Schritt */
+#error { margin: 0 0 20px; padding: 14px; }
+#error h3 { margin: 0 0 6px; font-size: 19px; line-height: 1.25; }
+#error p { margin: 0; }
+#error ul { margin: 12px 0 0; padding-left: 1.2em; }
+#error li:last-child { margin-bottom: 0; }
+#error .hint { margin-top: 8px; }
+#engine-box, #faillog { margin-top: 16px; }
 
 /* VW: Steuergeräte */
 .soft { color: var(--soft); }

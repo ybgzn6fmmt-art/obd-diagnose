@@ -18,6 +18,7 @@
   const SETUP_REPEATS = 10;  // danach gibt das Steuergerät auf
   const ACK_REPEATS = 2;     // unbestätigter Frame wird so oft wiederholt, dann A8
   const PARAMS = [0x0f, 0x8a, 0xff, 0x4a, 0xff];
+  const DEMO_VIN = 'WVWZZZ1KDEMO00001';
 
   // Dienste, die etwas verändern oder Zugriff verlangen. Ein reines Lesegerät sendet keinen davon.
   const CHANGING = new Set([0x04, 0x11, 0x14, 0x27, 0x28, 0x2c, 0x2e, 0x2f, 0x30, 0x31, 0x34, 0x35, 0x36, 0x37, 0x3b, 0x3d, 0x85]);
@@ -237,7 +238,8 @@
     constructor(options) {
       this.opt = Object.assign({
         latency: 30,        // ms je Richtung über Bluetooth
-        kline: 'slow',      // 'slow': genormtes OBD nur mit ATSP4, 'none': gar nicht
+        kline: 'slow',      // genormtes OBD über die K-Leitung. 'slow': nur mit ATSP4, 'fast': nur mit ATSP5, 'none': gar nicht
+        obdCan: false,      // true: genormtes OBD antwortet auch über CAN, mit ATSP6 und ATCAF1
         atv1: true,         // false: Adapter kennt ATV1 nicht, nur ATPBC001 + ATSPB
         vw: true,           // false: auf dem CAN-Bus antwortet niemand
         ignition: true,
@@ -248,6 +250,11 @@
         idleClose: 2000,    // ms ohne Verkehr, bis ein Steuergerät den Kanal schließt
         virtual: false,     // true: nicht wirklich warten
         many: false,        // true: 40 Fehler in der Zentralelektrik, für lange Antworten
+        // Adapter, der sich bei einer CAN-Anfrage aufhängt und kein '>' mehr schickt:
+        // 'count': mit Antwortzähler, 'v1': solange ATV1 gilt (ATSPB geht), 'can': immer, 'noack': wenn niemand bestätigt
+        hang: null,
+        wake: 'char',       // 'char': jedes Zeichen bricht ab, 'reset': erst ATZ hilft, 'never': nur Abziehen hilft
+        partial: false,     // true: schon empfangene Zeilen kommen vor dem Hänger noch an
       }, options);
       this.modules = MODULES.map((def) => new Module(this, def));
       if (this.opt.many) this.modules.find((m) => m.number === 0x09).dtcs = Array.from({ length: 40 }, (_, i) => [1490 + i, i % 3 ? 0x24 : 0x6a]);
@@ -255,7 +262,7 @@
       this.requests = [];   // jede vollständige KWP2000-Anfrage
       this.frames = [];     // Busmitschnitt, begrenzt
       this.commands = [];   // Befehle an den Adapter, begrenzt
-      this.stats = { repeats: 0, closedByModule: 0, idleClosed: 0, setupExpired: 0, sequenceErrors: 0, badLength: 0, unclosed: 0, stopped: 0, missed: 0 };
+      this.stats = { repeats: 0, closedByModule: 0, idleClosed: 0, setupExpired: 0, sequenceErrors: 0, badLength: 0, unclosed: 0, stopped: 0, missed: 0, hangs: 0, woken: 0 };
       this.time = 0;        // Uhr des Busses
       this.events = [];
       this.listen = null;
@@ -314,6 +321,22 @@
 
     _input(text) {
       if (this.closed) return;
+      if (this.job && this.job.hung) {
+        if (this.opt.wake === 'never') return;
+        if (this.opt.wake === 'reset') {
+          this.input += text;
+          const lines = this.input.toUpperCase().split('\r').slice(0, -1);
+          if (!lines.some((l) => l.replace(/[\s\0]/g, '') === 'ATZ')) return;
+          text = 'ATZ\r';
+        }
+        this.job = null;
+        this.input = '';
+        this.stats.woken++;
+        if (this.opt.wake !== 'reset') {
+          this._deliver('STOPPED', Math.max(this._now(), this.time));
+          return;
+        }
+      }
       if (this.job) {
         // Jedes Zeichen während einer laufenden Abfrage bricht sie ab.
         this.job.dead = true;
@@ -335,17 +358,29 @@
       if (this.commands.length > 5000) this.commands.shift();
       this._runUntil(arrival);
       const echo = this.echo ? line + '\r' : '';
-      const { text: reply, done } = this._execute(cmd, Math.max(arrival, this.time));
-      this._deliver(echo + reply, done);
+      const { text: reply, done, hang } = this._execute(cmd, Math.max(arrival, this.time));
+      if (hang) this._hang(echo + reply, done);
+      else this._deliver(echo + reply, done);
     }
 
     _deliver(reply, done) {
-      const out = (reply ? reply + '\r\r>' : '\r>').replace(/\r/g, this.linefeed ? '\r\n' : '\r');
       this.job = this._later(done - this._now() + this.opt.latency, () => {
         this.job = null;
         this.virtualNow = Math.max(this.virtualNow, done + this.opt.latency);
-        for (let i = 0; i < out.length && this.ondata; i += 20) this.ondata(out.slice(i, i + 20));
+        this._emit(reply ? reply + '\r\r>' : '\r>');
       });
+    }
+
+    // Kein Prompt, keine geplante Antwort: Der Adapter bleibt beschäftigt, bis ihn etwas weckt.
+    _hang(reply, done) {
+      this.stats.hangs++;
+      this.job = { dead: false, hung: true };
+      if (reply) this._later(done - this._now() + this.opt.latency, () => this._emit(reply));
+    }
+
+    _emit(text) {
+      const out = text.replace(/\r/g, this.linefeed ? '\r\n' : '\r');
+      for (let i = 0; i < out.length && this.ondata; i += 20) this.ondata(out.slice(i, i + 20));
     }
 
     // ---------- Bus ----------
@@ -496,10 +531,29 @@
       if (!data.length) return wait('?', 2);
       if (p === '0') return wait('SEARCHING...\rUNABLE TO CONNECT', 6000);
       if (p === '3' || p === '4' || p === '5') return this._klineRequest(data, count, t, wait);
+      if ('6789ABC'.includes(p) && this._hangs(cmd)) return this._hungRequest(data, t, wait);
       if (p === '6' || p === 'B') return this._canRequest(data, count, t, wait);
       if (p === '7') return wait(this.opt.ignition ? 'NO DATA' : 'CAN ERROR', this.st * 4.096);
       if (p === '8' || p === '9' || p === 'A' || p === 'C') return wait('CAN ERROR', 120);
       return wait('NO DATA', this.st * 4.096);
+    }
+
+    _hangs(cmd) {
+      switch (this.opt.hang) {
+        case 'count': return cmd.length % 2 === 1;
+        case 'v1': return this.variable && this.protocol !== 'B';
+        case 'can': return true;
+        case 'noack': return !this.opt.ignition || !(this.opt.vw || this.opt.obdCan);
+        default: return false;
+      }
+    }
+
+    // Die Anfrage geht noch auf den Bus, der Adapter findet danach aber kein Ende.
+    _hungRequest(data, t, wait) {
+      const sent = this.protocol === '6' || this.protocol === 'B';
+      const r = sent ? this._canRequest(data, 0, t, wait) : { text: '', done: t };
+      if (r.text === '?') return r; // wurde gar nicht gesendet
+      return { text: this.opt.partial && r.lines ? r.lines.map((l) => l + '\r').join('') : '', done: r.done, hang: true };
     }
 
     _canRequest(data, count, t, wait) {
@@ -520,20 +574,37 @@
       const header = parseInt((this.header || '7DF').slice(-3), 16) & 0x7ff;
       if (this.responses) this.listen = w;
       if (this.opt.vw) this._toCar(header, frame);
+      const obd = this.opt.obdCan && !user && this.caf && (header === 0x7df || header === 0x7e0);
+      if (obd) this._obdOnCan(data).forEach((f, k) => this._schedule(12 + 8 * k, () => this._toTester(0x7e8, f)));
       if (!this.responses) return { text: '', done: this.time };
       while (!w.full && this.events.length && this.events[0].t <= w.deadline) this._step();
       this.listen = null;
       if (!w.full) this._runUntil(w.deadline);
-      return { text: w.lines.length ? w.lines.join('\r') : 'NO DATA', done: this.time };
+      return { text: w.lines.length ? w.lines.join('\r') : 'NO DATA', done: this.time, lines: w.lines };
+    }
+
+    // Genormtes OBD2 über CAN: Einzelnachricht oder Folge nach ISO 15765-2, immer 8 Byte lang
+    _obdOnCan(q) {
+      const [mode, pid] = q;
+      const codes = { 0x03: this.obd.stored, 0x07: this.obd.waiting }[mode];
+      const vin = mode === 0x09 && pid === 0x02;
+      const answer = codes ? [mode + 0x40, codes.length / 2, ...codes]
+        : vin ? [0x49, 0x02, 0x01, ...chars(DEMO_VIN)] : this._obd(q)[0];
+      if (!answer) return [];
+      const pad = (b) => b.concat(Array(8 - b.length).fill(0));
+      if (answer.length < 8) return [pad([answer.length, ...answer])];
+      const frames = [[0x10 | (answer.length >> 8), answer.length & 255, ...answer.slice(0, 6)]];
+      for (let i = 6, n = 1; i < answer.length; i += 7, n++) frames.push(pad([0x20 | (n & 15), ...answer.slice(i, i + 7)]));
+      return frames;
     }
 
     _klineRequest(data, count, t, wait) {
       const slow = this.protocol !== '5';
-      const works = this.opt.kline === 'slow' && this.opt.ignition && this.protocol === '4';
+      const works = this.opt.ignition && this.protocol === { slow: '4', fast: '5' }[this.opt.kline];
       if (!works) return wait(`BUS INIT: ${slow ? '...' : ''}ERROR`, slow ? 2600 : 400);
       let prefix = '';
       let ms = 0;
-      if (!this.connected) { this.connected = true; prefix = 'BUS INIT: ...OK\r'; ms = 2600; }
+      if (!this.connected) { this.connected = true; prefix = `BUS INIT: ${slow ? '...' : ''}OK\r`; ms = slow ? 2600 : 400; }
       // Ein für den CAN-Bus gesetzter Kopf gilt weiter, bis er zurückgesetzt wird.
       const messages = !this.header || /^C.33F1$/.test(this.header) ? this._obd(data) : [];
       const shown = count ? messages.slice(0, count) : messages;
@@ -559,7 +630,7 @@
         return [[0x44]];
       }
       if (mode === 0x09 && pid === 0x02) {
-        const vin = [0, 0, 0, ...chars('WVWZZZ1KDEMO00001')];
+        const vin = [0, 0, 0, ...chars(DEMO_VIN)];
         return [0, 1, 2, 3, 4].map((i) => [0x49, 0x02, i + 1, ...vin.slice(i * 4, i * 4 + 4)]);
       }
       if (mode !== 0x01) return [];
