@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="light dark">
 <title>OBD Diagnose</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="style.css?v=5">
+<link rel="stylesheet" href="style.css?v=6">
 </head>
 <body>
 <header>
@@ -21,7 +21,7 @@
     <ol>
       <li>Adapter in die OBD2-Buchse stecken, meist unter dem Lenkrad.</li>
       <li>Zündung ganz einschalten, bis die Lampen im Kombiinstrument leuchten. Nur das Radio reicht nicht. Der Motor kann aus bleiben.</li>
-      <li>Auf Verbinden tippen und den Adapter auswählen, oft „OBDII“, „V-LINK“ oder „IOS-Vlink“.</li>
+      <li>Auf Verbinden tippen und den Adapter auswählen, zum Beispiel „OBDLink CX“, „OBDII“ oder „IOS-Vlink“. Fragt das iPhone nach einer Kopplung, tippe auf „Koppeln“.</li>
     </ol>
     <fieldset id="mode">
       <legend>Welches Auto?</legend>
@@ -56,13 +56,14 @@
       <ul>
         <li>iPhone-Einstellungen → Apps → Bluefy: Bluetooth muss erlaubt sein.</li>
         <li>Andere OBD-Apps ganz schließen, auch auf anderen Handys. Ein verbundener Adapter ist für alle anderen unsichtbar.</li>
-        <li>Steht der Adapter in den iPhone-Einstellungen unter Bluetooth, dort „Dieses Gerät ignorieren“ wählen.</li>
+        <li>OBDLink CX: Neu koppeln geht nur in den ersten 5 Minuten nach dem Einstecken. Fragt das iPhone nach einer PIN, ist es 123456.</li>
+        <li>Steht der Adapter in den iPhone-Einstellungen unter Bluetooth, dort „Dieses Gerät ignorieren“ wählen, den Adapter neu einstecken und wieder hier verbinden.</li>
         <li>Adapter abziehen, 10 Sekunden warten, wieder einstecken. Eine Lampe am Adapter sollte leuchten.</li>
         <li>Auch Einträge ohne Namen ausprobieren.</li>
       </ul>
       <p id="diag" class="hint"></p>
     </div>
-    <p class="hint">Version 5</p>
+    <p class="hint">Version 6</p>
   </section>
 
   <!-- Standard-OBD2 -->
@@ -157,11 +158,11 @@
 </dialog>
 
 <!-- Die Nummer bei jeder Änderung erhöhen, sonst zeigt das Handy die alte Version aus dem Zwischenspeicher. -->
-<script src="obd.js?v=5"></script>
-<script src="codes.js?v=5"></script>
-<script src="vwdata.js?v=5"></script>
-<script src="vw.js?v=5"></script>
-<script src="vwsim.js?v=5"></script>
-<script src="app.js?v=5"></script>
+<script src="obd.js?v=6"></script>
+<script src="codes.js?v=6"></script>
+<script src="vwdata.js?v=6"></script>
+<script src="vw.js?v=6"></script>
+<script src="vwsim.js?v=6"></script>
+<script src="app.js?v=6"></script>
 </body>
 </html>

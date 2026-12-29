@@ -460,11 +460,11 @@
   async function answers(transport) {
     return new Promise((resolve) => {
       let text = '';
-      const timer = setTimeout(() => resolve(false), 2500);
-      const done = (ok) => { clearTimeout(timer); resolve(ok); };
-      transport.ondata = (t) => { text += t; if (text.includes('>')) done(true); };
-      transport.onclose = () => done(false);
-      transport.write('ATI\r').catch(() => done(false));
+      const done = (result) => { clearTimeout(timer); resolve(result); };
+      const timer = setTimeout(() => done(text ? 'nur Teile: ' + text.trim() : 'stumm'), 2500);
+      transport.ondata = (t) => { text += t; if (text.includes('>')) done('ok'); };
+      transport.onclose = () => done('getrennt');
+      transport.write('ATI\r').catch((e) => done('abgelehnt: ' + errorText(e)));
     });
   }
 
@@ -486,8 +486,49 @@
     return found;
   }
 
-  async function connectBle(onStep) {
+  // Mitschnitt des letzten Verbindungsaufbaus, für den Fall, dass schon das Verbinden scheitert
+  const bleLog = [];
+
+  // Sucht den Kanal, der antwortet. refused: Der Adapter hat Zugriffe abgelehnt, vielleicht fehlt noch die Kopplung.
+  async function findChannel(device, note) {
+    const server = await device.gatt.connect(); // kehrt sofort zurück, wenn die Verbindung noch steht
+    const services = await findServices(server);
+    let refused = false;
+    for (const service of services) {
+      const chars = await service.getCharacteristics();
+      const inputs = chars.filter((c) => c.properties.notify || c.properties.indicate);
+      const outputs = chars.filter((c) => c.properties.write || c.properties.writeWithoutResponse);
+      note(`Dienst ${service.uuid || '?'}: empfangen ${inputs.map((c) => c.uuid || '?').join(', ') || '-'}, senden ${outputs.map((c) => c.uuid || '?').join(', ') || '-'}`);
+      for (const input of inputs) {
+        try {
+          await input.startNotifications();
+        } catch (e) {
+          refused = true;
+          note(`Empfang ${input.uuid || '?'} abgelehnt: ${errorText(e)}`);
+          continue;
+        }
+        for (const output of outputs) {
+          const transport = new BleTransport(device, input, output);
+          const result = await answers(transport);
+          note(`ATI an ${output.uuid || '?'}: ${result}`);
+          if (result === 'ok') return { transport };
+          transport.release();
+          if (result.startsWith('abgelehnt')) refused = true;
+        }
+      }
+    }
+    return { refused, empty: !services.length };
+  }
+
+  // chosen wird gerufen, sobald in der Liste ein Gerät ausgewählt ist.
+  async function connectBle(onStep, { pause = 2000, chosen = () => {} } = {}) {
     if (!navigator.bluetooth) throw new Error('Dieser Browser kann kein Bluetooth.');
+    bleLog.length = 0;
+    const started = Date.now();
+    const note = (text) => {
+      if (text.startsWith('Dienst') && bleLog.some((l) => l.endsWith(text))) return; // bei jedem Durchgang gleich
+      bleLog.push(`${((Date.now() - started) / 1000).toFixed(2)} # Bluetooth: ${text}`);
+    };
     onStep('Adapter in der Liste auswählen …');
     let device;
     try {
@@ -499,27 +540,37 @@
       error.noDevice = true;
       throw error;
     }
+    chosen();
+    // Verschlüsselte Adapter wie der OBDLink CX lehnen alles ab, bis die Kopplung auf dem iPhone bestätigt ist.
+    // Danach klappt derselbe Zugriff, manchmal erst nach einer kurzen Trennung. Deshalb mehrere Durchgänge.
+    const secure = /obdlink/i.test(device.name || '');
+    const passes = secure ? 20 : 5;
+    const PAIR = 'Fragt das iPhone nach einer Kopplung, tippe auf „Koppeln“ …';
+    note(`Gerät „${device.name || 'ohne Namen'}“`);
     try {
-      onStep('Adapter wird verbunden …');
-      const server = await device.gatt.connect();
-      const services = await findServices(server);
-      if (!services.length) {
-        throw new Error(`„${device.name || 'Gerät ohne Namen'}“ hat keinen bekannten OBD-Kanal. War es der richtige Eintrag in der Liste?`);
-      }
-      for (const service of services) {
-        const chars = await service.getCharacteristics();
-        const inputs = chars.filter((c) => c.properties.notify || c.properties.indicate);
-        const outputs = chars.filter((c) => c.properties.write || c.properties.writeWithoutResponse);
-        for (const input of inputs) {
-          try { await input.startNotifications(); } catch (e) { continue; }
-          for (const output of outputs) {
-            const transport = new BleTransport(device, input, output);
-            if (await answers(transport)) return transport;
-            transport.release();
-          }
+      onStep(secure ? 'Adapter wird verbunden. ' + PAIR : 'Adapter wird verbunden …');
+      let refused = false;
+      for (let pass = 1; pass <= passes; pass++) {
+        if (pass > 1) {
+          onStep('Adapter wartet auf die Kopplung. ' + PAIR);
+          await new Promise((r) => setTimeout(r, pause));
         }
+        let found;
+        try {
+          found = await findChannel(device, note);
+        } catch (e) {
+          note(`Durchgang ${pass} abgebrochen: ${errorText(e)}`);
+          if (!secure && !refused) throw e;
+          continue;
+        }
+        if (found.transport) return found.transport;
+        if (found.empty && !secure) {
+          throw new Error(`„${device.name || 'Gerät ohne Namen'}“ hat keinen bekannten OBD-Kanal. War es der richtige Eintrag in der Liste?`);
+        }
+        refused = refused || !!found.refused;
+        if (!secure && !refused) throw new Error('Dieses Gerät antwortet nicht wie ein ELM327-Adapter.');
       }
-      throw new Error('Dieses Gerät antwortet nicht wie ein ELM327-Adapter.');
+      throw new Error('Der Adapter hat die Verbindung nicht freigegeben. Zieh ihn ab, steck ihn wieder ein, verbinde in den ersten 5 Minuten neu und bestätige die Kopplung.');
     } catch (e) {
       if (device.gatt.connected) device.gatt.disconnect();
       throw e;
@@ -598,5 +649,5 @@
     }
   }
 
-  root.OBD = { Elm, DemoTransport, connectBle, errorText, SERVICES, PIDS, parseMessages, parseDtcs, parseVin, decodeDtc, findError };
+  root.OBD = { Elm, DemoTransport, connectBle, bleLog, errorText, SERVICES, PIDS, parseMessages, parseDtcs, parseVin, decodeDtc, findError };
 })(window);

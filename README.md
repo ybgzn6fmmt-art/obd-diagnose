@@ -10,6 +10,8 @@ Web-App zum Auslesen von Fehlercodes und Messwerten über einen ELM327-Adapter m
 Safari unterstützt kein Web Bluetooth. Die Seite muss über HTTPS erreichbar sein und in der App „Bluefy“ geöffnet werden.
 Der Adapter muss Bluetooth Low Energy (Bluetooth 4.0 oder neuer) können.
 
+Verschlüsselte Adapter wie der OBDLink CX verlangen beim ersten Mal eine Kopplung. Sie geht nur in den ersten 5 Minuten nach dem Einstecken. Die App wartet, bis sie auf dem iPhone bestätigt ist.
+
 ## Ohne Auto testen
 
 Fahrzeugtyp auswählen und die Demo starten. Für VW antwortet ein nachgebauter Golf 5, alle Werte sind erfunden.

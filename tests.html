@@ -56,10 +56,20 @@
 
   // Nachgebauter Bluetooth-Adapter, der sich so streng verhält wie Bluefy
   eq('Kennungen in voller Schreibweise', OBD.SERVICES.every((s) => /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(s)), true);
-  const fakeBluetooth = (listAll) => {
+  // locked: so viele Zugriffe werden abgelehnt, bevor die Kopplung steht. where: beim Empfangen oder erst beim Senden.
+  // drop: Mit der Kopplung bricht die Verbindung einmal ab.
+  const fakeBluetooth = (listAll, { name = 'IOS-Vlink', locked = 0, where = 'notify', drop = false } = {}) => {
     const demo = new DemoTransport();
-    const notify = Object.assign(new EventTarget(), { properties: { notify: true }, startNotifications: async () => {} });
+    const gate = (kind) => {
+      if (!device.gatt.connected) throw new Error('Nicht verbunden.');
+      if (kind !== where || locked <= 0) return;
+      locked--;
+      if (!locked && drop) device.gatt.connected = false;
+      throw new Error('Authentication is insufficient.');
+    };
+    const notify = Object.assign(new EventTarget(), { properties: { notify: true }, startNotifications: async () => gate('notify') });
     const send = { properties: { writeWithoutResponse: true }, writeValue: async (b) => {
+      gate('write');
       if (b.length > 20) throw new Error('zu lang');
       demo.write(new TextDecoder().decode(b));
     } };
@@ -68,7 +78,7 @@
       notify.dispatchEvent(new Event('characteristicvaluechanged'));
     };
     const service = { getCharacteristics: async () => [notify, send] };
-    const device = Object.assign(new EventTarget(), { name: 'IOS-Vlink', gatt: { connected: false, disconnect() { this.connected = false; } } });
+    const device = Object.assign(new EventTarget(), { name, gatt: { connected: false, disconnect() { this.connected = false; } } });
     device.gatt.connect = async () => {
       device.gatt.connected = true;
       return {
@@ -85,6 +95,24 @@
     await ble.init();
     eq('Bluetooth: Fehlercodes lesen' + (listAll ? '' : ', Kanäle einzeln gesucht'), await ble.dtcs(3), ['P0299', 'P0171']);
     ble.close();
+  }
+  const PAIRING = 'Adapter wartet auf die Kopplung. Fragt das iPhone nach einer Kopplung, tippe auf „Koppeln“ …';
+  for (const [title, options] of [
+    ['beim Empfangen', { name: 'OBDLink CX', locked: 6 }], ['beim Senden', { name: 'OBDLink CX', locked: 6, where: 'write' }],
+    ['mit kurzer Trennung', { name: 'OBDLink CX', locked: 3, drop: true }], ['bei unbekanntem Namen', { name: '', locked: 3 }],
+  ]) {
+    useBluetooth(fakeBluetooth(true, options));
+    const steps = []; let chosen = 0;
+    const ble = new Elm(await OBD.connectBle((t) => steps.push(t), { pause: 5, chosen: () => { chosen++; } }));
+    await ble.init();
+    eq(`Kopplung ${title}`, [await ble.dtcs(3), chosen, steps.includes(PAIRING), OBD.bleLog.some((l) => l.includes('Authentication is insufficient.'))], [['P0299', 'P0171'], 1, true, true]);
+    ble.close();
+  }
+  for (const [title, name] of [['OBDLink', 'OBDLink CX'], ['anderer Adapter', 'OBDII']]) {
+    useBluetooth(fakeBluetooth(true, { name, locked: 1000 }));
+    const started = performance.now();
+    eq(`Kopplung nie bestätigt, ${title}`, await OBD.connectBle(() => {}, { pause: 5 }).then(() => 'verbunden', (e) => /^Der Adapter hat die Verbindung nicht freigegeben/.test(e.message)), true);
+    eq(`Danach schnell beendet, ${title}`, performance.now() - started < 3000, true);
   }
   const refuse = async (reason) => {
     useBluetooth({ requestDevice: async () => { throw reason; } });

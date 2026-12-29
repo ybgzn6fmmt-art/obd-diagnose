@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  const { Elm, DemoTransport, connectBle, errorText, PIDS } = window.OBD;
+  const { Elm, DemoTransport, connectBle, bleLog, errorText, PIDS } = window.OBD;
   const $ = (id) => document.getElementById(id);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const STORE = 'obd-istwerte';
@@ -9,7 +9,7 @@
   const ENGINE = 0x01;
   const GEARBOX = 0x02;
   const AIRBAG = 0x15;
-  const VERSION = 5;
+  const VERSION = 6;
 
   let elm = null;
   let connecting = null; // Adapter, mit dem gerade erst das Auto gesucht wird
@@ -90,6 +90,7 @@
   function logText() {
     let text = '';
     try { text = logSource ? logSource.logText() : ''; } catch (e) { text = errorText(e); }
+    if (!demo) text = [...bleLog, text].filter(Boolean).join('\n');
     return `OBD Diagnose, Version ${VERSION}${demo ? ', Demo mit erfundenen Werten' : ''}\n${text || 'Noch nichts aufgezeichnet.'}`;
   }
 
@@ -146,10 +147,12 @@
     // Öffnet der Browser die Liste gar nicht, käme sonst nie eine Rückmeldung.
     const helpTimer = isDemo || car ? 0 : setTimeout(showHelp, 8000);
     try {
-      if (!car) car = new Elm(await getTransport());
-      clearTimeout(helpTimer);
-      $('help').hidden = true;
-      demo = isDemo;
+      if (!car) {
+        logSource = null; // scheitert schon das Verbinden, gehört das alte Protokoll nicht dazu
+        demo = isDemo;
+        // Ab der Auswahl passt die Hilfe zur leeren Liste nicht mehr, das Koppeln darf dauern.
+        car = new Elm(await getTransport(() => { clearTimeout(helpTimer); $('help').hidden = true; }));
+      }
       begin(car);
       setState('Adapter wird vorbereitet …');
       await car.reset();
@@ -245,7 +248,7 @@
     connecting = elm = bus = null;
     if (car) car.close();
     setState('Nicht verbunden');
-    showError(cancelled ? null : { text: errorText(e), steps: gone ? RESTART : [], log: !!car });
+    showError(cancelled ? null : { text: errorText(e), steps: gone ? RESTART : [], log: !!car || bleLog.length > 0 });
     if (e && e.noDevice) showHelp();
   }
 
@@ -889,7 +892,7 @@
   }
   $('nobt').hidden = !!navigator.bluetooth;
   $('connect').disabled = !navigator.bluetooth;
-  $('connect').onclick = () => connect(() => connectBle(setState), false);
+  $('connect').onclick = () => connect((chosen) => connectBle(setState, { chosen }), false);
   $('demo').onclick = () => connect(async () => (mode === 'vw' ? new window.GolfSim() : new DemoTransport()), true);
   $('disconnect').onclick = disconnect;
   $('engine-only').onclick = engineOnly;
