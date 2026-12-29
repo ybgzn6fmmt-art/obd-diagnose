@@ -1,6 +1,9 @@
 # OBD Diagnose
 
-Web-App zum Auslesen von Fehlercodes und Istwerten über einen ELM327-Adapter mit Bluetooth Low Energy.
+Web-App zum Auslesen von Fehlercodes und Messwerten über einen ELM327-Adapter mit Bluetooth Low Energy.
+
+- **VW, Audi, Seat, Škoda (etwa 2004 bis 2010):** alle verbauten Steuergeräte und Messwertblöcke über das VW-Protokoll TP 2.0 mit KWP2000. Dieser Teil liest nur.
+- **Andere Autos:** Fehlercodes und Istwerte des Motors über Standard-OBD2. Hier lassen sich Fehlercodes auch löschen.
 
 ## Auf dem iPhone
 
@@ -9,14 +12,33 @@ Der Adapter muss Bluetooth Low Energy (Bluetooth 4.0 oder neuer) können.
 
 ## Ohne Auto testen
 
-`index.html` öffnen und die Demo starten. `tests.html` prüft die Protokoll-Logik.
+Fahrzeugtyp auswählen und die Demo starten. Für VW antwortet ein nachgebauter Golf 5, alle Werte sind erfunden.
+Die Dateien `tests*.html` prüfen die Protokoll-Logik.
+
+## Wenn etwas nicht klappt
+
+„Protokoll kopieren“ liefert den Mitschnitt zwischen App, Adapter und Auto. Er kann die Fahrgestellnummer enthalten,
+gehört also nicht ungeprüft in öffentliche Foren oder Issues.
 
 ## Dateien
 
-- `obd.js`: Bluetooth, ELM327, OBD2-Protokoll, Demo-Auto
-- `codes.js`: Beschreibungen der Fehlercodes
+- `obd.js`: Bluetooth, ELM327, Standard-OBD2, Demo-Auto
+- `vw.js`: VW-Protokoll TP 2.0 und KWP2000
+- `vwdata.js`: Namen der Steuergeräte, Fehlertexte, Formeln der Messwertblöcke
+- `vwsim.js`: nachgebauter Golf 5 für Demo und Tests
+- `codes.js`: Beschreibungen genormter Fehlercodes
 - `app.js`, `index.html`, `style.css`: Oberfläche
 
 ## Grenzen
 
-Nur genormte, abgasrelevante Daten. ABS, Airbag und herstellereigene Messwerte werden nicht gelesen.
+- Neuere Modelle ab etwa 2010 nutzen meist ein anderes Protokoll (UDS), das die App nicht spricht.
+- Die Bedeutung der Messwertfelder hängt vom Steuergerät ab. Die Formeln stammen aus freien Projekten, nicht von VW.
+- Kein Codieren, keine Anpassungen, keine Stellglieddiagnose.
+
+## Quellen
+
+Als Nachschlagequellen für das VW-Protokoll, ohne übernommenen Code:
+
+- [jazdw.net/tp20](https://jazdw.net/tp20): Beschreibung von TP 2.0
+- [kyle799/obd2tool](https://github.com/kyle799/obd2tool): Erfahrungen mit TP 2.0 über einen ELM327 am echten Auto
+- [jazdw/vag-blocks](https://github.com/jazdw/vag-blocks): Steuergeräteliste und Messwertblöcke

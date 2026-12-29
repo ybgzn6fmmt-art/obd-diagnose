@@ -1,0 +1,610 @@
+// Simulierter Golf 5 (Schaltwagen) hinter einem ELM327-Adapter. Nur zum Testen und für die Demo.
+//
+// Grundlage sind die öffentliche TP-2.0-Beschreibung (jazdw.net/tp20) und ein dokumentierter
+// Fahrzeugtest eines anderen Projekts. Alle Teilenummern, Adressen und Fehler sind erfunden.
+//
+// Der Datenbus läuft als Ereignisliste mit eigener Uhr. Mit { virtual: true } wartet der Simulator
+// nicht wirklich, die Zeitfenster auf dem Bus stimmen aber trotzdem.
+(function (root) {
+  'use strict';
+
+  const hex = (n, w = 2) => n.toString(16).toUpperCase().padStart(w, '0');
+  const toBytes = (s) => (s.match(/../g) || []).map((b) => parseInt(b, 16));
+  const chars = (s) => [...s].map((c) => c.charCodeAt(0));
+  // Zeitangabe in TP 2.0: die obersten zwei Bits sind die Einheit, der Rest zählt.
+  const timing = (b) => (b & 0x3f) * [0.1, 1, 10, 100][b >> 6];
+
+  const SETUP_REPEAT = 20;   // ms zwischen den Wiederholungen der Aufbauantwort
+  const SETUP_REPEATS = 10;  // danach gibt das Steuergerät auf
+  const ACK_REPEATS = 2;     // unbestätigter Frame wird so oft wiederholt, dann A8
+  const PARAMS = [0x0f, 0x8a, 0xff, 0x4a, 0xff];
+
+  // Dienste, die etwas verändern oder Zugriff verlangen. Ein reines Lesegerät sendet keinen davon.
+  const CHANGING = new Set([0x04, 0x11, 0x14, 0x27, 0x28, 0x2c, 0x2e, 0x2f, 0x30, 0x31, 0x34, 0x35, 0x36, 0x37, 0x3b, 0x3d, 0x85]);
+
+  // number: Nummer wie in der Werkstatt, addr: logische Adresse auf dem Bus (absichtlich oft anders).
+  // session: verlangt erst 10 89. late: antwortet hinter dem Gateway verzögert.
+  // topbit: setzt das oberste Bit der Länge. noIdent: lehnt 1A mit "nicht unterstützt" ab.
+  const MODULES = [
+    { number: 0x01, addr: 0x01, part: '1K0DEMO906AA', text: 'DEMO MOTOR 1,9l TDI', dtcs: [[0x0299, 0x20], [0x0401, 0x60]], blocks: true },
+    { number: 0x03, addr: 0x03, part: '1K0DEMO907AB', text: 'DEMO BREMSEN ABS', dtcs: [] },
+    { number: 0x08, addr: 0x08, part: '1K0DEMO907AC', text: 'DEMO KLIMAANLAGE', dtcs: [[787, 0x62], [792, 0x24]], late: true, topbit: true },
+    { number: 0x09, addr: 0x20, part: '1K0DEMO937AD', text: 'DEMO ZENTRALELEKTRIK', dtcs: [[978, 0x6a], [985, 0x24]], session: true, late: true },
+    { number: 0x15, addr: 0x05, part: '1K0DEMO909AE', text: 'DEMO AIRBAG', dtcs: [[588, 0x24]], session: true },
+    { number: 0x17, addr: 0x07, part: '1K0DEMO920AF', text: 'DEMO KOMBIINSTRUMENT', dtcs: [[1314, 0x24]], session: true },
+    { number: 0x19, addr: 0x1f, part: '1K0DEMO907AG', text: 'DEMO GATEWAY', dtcs: [[1304, 0x24]], gateway: true },
+    { number: 0x42, addr: 0x22, part: '1K0DEMO959AH', text: 'DEMO TUER FAHRER', dtcs: [[928, 0x60]], late: true },
+    { number: 0x44, addr: 0x09, part: '1K0DEMO909AJ', text: 'DEMO LENKHILFE', dtcs: [[778, 0x25]] },
+    { number: 0x46, addr: 0x21, part: '1K0DEMO959AK', text: 'DEMO KOMFORTSYSTEM', dtcs: [], session: true, late: true },
+    { number: 0x52, addr: 0x23, part: '1K0DEMO959AL', text: 'DEMO TUER BEIFAHRER', dtcs: [[929, 0x24]], late: true },
+    { number: 0x56, addr: 0x56, part: '1K0DEMO035AM', text: 'DEMO RADIO', dtcs: [], late: true, noIdent: true },
+  ];
+
+  // Nur im Verzeichnis des Gateways: nicht verbaut (Status 0), nicht erreichbar, und die Eigenheit,
+  // dass die Nummern 00 und 04 mit der Adresse 13 gemeldet werden, obwohl es sie nicht gibt.
+  const LISTED_ONLY = [[0x00, 0x13, 0x01], [0x04, 0x13, 0x01], [0x02, 0x02, 0x00], [0x16, 0x2c, 0x00], [0x76, 0x2a, 0x18]];
+
+  // ---------- Ein Steuergerät mit TP 2.0 und KWP2000 ----------
+
+  class Module {
+    constructor(sim, def) {
+      Object.assign(this, def);
+      this.sim = sim;
+      this.ch = null;
+    }
+
+    _after(ms, fn) {
+      const ch = this.ch;
+      return this.sim._schedule(ms, () => { if (this.ch === ch) fn(); });
+    }
+
+    _send(data) { this.sim._toTester(this.ch.id, data); }
+
+    _close(notify) {
+      if (notify) this._send([0xa8]);
+      this.ch = null;
+    }
+
+    setup(d) {
+      const ch = this.ch = { state: 'setup', id: d[4] | ((d[5] & 15) << 8) };
+      let sent = 0;
+      const tick = () => {
+        if (ch.state !== 'setup') return;
+        if (sent > SETUP_REPEATS) { this.sim.stats.setupExpired++; this.ch = null; return; }
+        this.sim._toTester(0x200 + this.addr, [0x00, 0xd0, d[4], d[5], 0x40, 0x07, 0x01]);
+        sent++;
+        this._after(SETUP_REPEAT, tick);
+      };
+      this._after(this.late ? 28 : 12, tick);
+    }
+
+    receive(d) {
+      const ch = this.ch;
+      if (!ch) return;
+      const op = d[0];
+      if (op === 0xa8 && d.length === 1) { this._after(3, () => this._close(true)); return; }
+      if (op === 0xa0 && d.length === 6) {
+        if (ch.state === 'setup') {
+          Object.assign(ch, {
+            state: 'open', rxSeq: 0, txSeq: 0, block: Math.min(15, Math.max(1, d[1])), t1: timing(d[2]) || 100, gap: timing(d[4]),
+            input: [], out: [], sending: null, session: false,
+          });
+        }
+        this._after(4, () => this._send([0xa1, ...PARAMS]));
+        this._idle();
+        return;
+      }
+      if (ch.state !== 'open') return;
+      this._idle();
+      if (op === 0xa3 && d.length === 1) { this._after(3, () => this._send([0xa1, ...PARAMS])); return; }
+      if (op === 0xa4 && d.length === 1) { ch.input = []; return; }
+      const kind = op >> 4;
+      if (kind === 0xb || kind === 0x9) this._ack(kind, op & 15);
+      else if (kind <= 3) this._data(kind, op & 15, d.slice(1));
+    }
+
+    // Ohne Verkehr schließt das Steuergerät den Kanal.
+    _idle() {
+      const ch = this.ch;
+      if (ch.idle) ch.idle.dead = true;
+      ch.idle = this._after(this.sim.opt.idleClose, () => { this.sim.stats.idleClosed++; this._close(true); });
+    }
+
+    // Frame vom Tester
+    _data(kind, seq, bytes) {
+      const ch = this.ch;
+      const wantsAck = !(kind & 2);
+      const ack = () => this._after(2, () => this._send([0xb0 | ch.rxSeq]));
+      if (seq !== ch.rxSeq) {
+        if (seq !== ((ch.rxSeq - 1) & 15)) this.sim.stats.sequenceErrors++;
+        if (wantsAck) ack(); // nennt den erwarteten Frame
+        return;
+      }
+      ch.rxSeq = (ch.rxSeq + 1) & 15;
+      ch.input.push(...bytes);
+      if (wantsAck) ack();
+      if (!(kind & 1)) return;
+      const length = (ch.input[0] << 8) | ch.input[1];
+      const request = ch.input.slice(2, 2 + length);
+      const complete = ch.input.length - 2 >= length && length > 0;
+      ch.input = [];
+      if (!complete) { this.sim.stats.badLength++; return; }
+      this.sim.requests.push({ module: this.number, request: request.map((b) => hex(b)).join(' ') });
+      const slow = this.sim.opt.pending.includes(this.number) && (request[0] === 0x18 || request[0] === 0x1a);
+      if (slow) this._after(22, () => this._queue([0x7f, request[0], 0x78]));
+      this._after(slow ? 380 : 14, () => this._queue(this._answer(request)));
+    }
+
+    // Eigene Nachricht senden: Länge voran, Bestätigung nach jedem Block und am Ende
+    _queue(payload) {
+      this.ch.out.push(payload);
+      this._next();
+    }
+
+    _next() {
+      const ch = this.ch;
+      if (ch.sending || !ch.out.length) return;
+      const payload = ch.out.shift();
+      const body = [(payload.length >> 8) | (this.topbit ? 0x80 : 0), payload.length & 255, ...payload];
+      const chunks = [];
+      for (let i = 0; i < body.length; i += 7) chunks.push(body.slice(i, i + 7));
+      ch.sending = { chunks, base: ch.txSeq, waiting: -1, timer: null };
+      this._frame(0, 0);
+    }
+
+    _frame(k, tries) {
+      const ch = this.ch;
+      const m = ch.sending;
+      const last = k === m.chunks.length - 1;
+      const wantsAck = last || (k + 1) % ch.block === 0;
+      this._send([((wantsAck ? 0 : 2) | (last ? 1 : 0)) << 4 | ((m.base + k) & 15), ...m.chunks[k]]);
+      if (tries) this.sim.stats.repeats++;
+      if (!wantsAck) {
+        m.timer = this._after(ch.gap, () => this._frame(k + 1, 0));
+        return;
+      }
+      m.waiting = k;
+      m.timer = this._after(ch.t1, () => {
+        if (tries < ACK_REPEATS) this._frame(k, tries + 1);
+        else { this.sim.stats.closedByModule++; this._close(true); }
+      });
+    }
+
+    _ack(kind, seq) {
+      const ch = this.ch;
+      const m = ch.sending;
+      if (!m || m.waiting < 0) return;
+      const k = m.waiting;
+      if (seq === ((m.base + k + 1) & 15)) {
+        m.timer.dead = true;
+        if (kind === 0x9) return; // bestätigt, aber nicht bereit: auf Bx warten
+        m.waiting = -1;
+        if (k === m.chunks.length - 1) {
+          ch.txSeq = (m.base + m.chunks.length) & 15;
+          ch.sending = null;
+          this._after(4, () => this._next());
+        } else {
+          m.timer = this._after(ch.gap, () => this._frame(k + 1, 0));
+        }
+        return;
+      }
+      // Bestätigung nennt einen früheren Frame desselben Blocks: ab dort noch einmal
+      const back = (m.base + k + 1 - seq) & 15;
+      if (back <= k % ch.block + 1) {
+        m.timer.dead = true;
+        m.waiting = -1;
+        m.timer = this._after(ch.gap, () => this._frame(k + 1 - back, 1));
+      }
+    }
+
+    // ---------- KWP2000 ----------
+
+    _answer(q) {
+      const [sid, p] = q;
+      const refuse = (code) => [0x7f, sid, code];
+      if (CHANGING.has(sid) || (sid === 0x10 && p !== 0x89)) {
+        this.sim.forbidden.push({ module: this.number, request: q.map((b) => hex(b)).join(' ') });
+        return refuse(0x11);
+      }
+      if (sid === 0x10) { this.ch.session = true; return [0x50, 0x89]; }
+      if (sid !== 0x1a && sid !== 0x18 && sid !== 0x21) return refuse(0x11);
+      if (sid === 0x1a && this.noIdent) return refuse(0x11);
+      if (sid === 0x1a && p === 0x9f && this.gateway) return this.sim.opt.gatewayList ? this._list() : refuse(0x12);
+      if (this.session && !this.ch.session) return refuse(0x80);
+      if (sid === 0x1a) {
+        if (p === 0x9b) return [0x5a, 0x9b, ...chars(this.part.padEnd(12).slice(0, 12) + '0001'), 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, ...chars(this.text.padEnd(24))];
+        if (p === 0x91) return [0x5a, 0x91, this.part.length + 1, ...chars(this.part), 0xff];
+        return refuse(0x12);
+      }
+      if (sid === 0x18) {
+        if (q.length !== 4 || p !== 0x02 || q[2] !== 0xff || q[3] !== 0x00) return refuse(0x12);
+        return [0x58, this.dtcs.length, ...this.dtcs.flatMap(([code, status]) => [code >> 8, code & 255, status])];
+      }
+      const fields = this.blocks && q.length === 2 && this.sim._block(p);
+      return fields ? [0x61, p, ...fields.flat()] : refuse(0x12);
+    }
+
+    _list() {
+      const entries = this.sim.modules.map((m) => [m.number, m.addr, 0x00, m.dtcs.length ? 0x05 : 0x01]);
+      const all = entries.concat(LISTED_ONLY.map(([n, a, s]) => [n, a, 0x00, s])).sort((x, y) => x[0] - y[0]).flat();
+      return [0x5a, 0x9f, all.length + 1, ...all, 5, 0, 0, 0, 0, 0xff];
+    }
+  }
+
+  // ---------- Adapter ----------
+
+  class GolfSim {
+    constructor(options) {
+      this.opt = Object.assign({
+        latency: 30,        // ms je Richtung über Bluetooth
+        kline: 'slow',      // 'slow': genormtes OBD nur mit ATSP4, 'none': gar nicht
+        atv1: true,         // false: Adapter kennt ATV1 nicht, nur ATPBC001 + ATSPB
+        vw: true,           // false: auf dem CAN-Bus antwortet niemand
+        ignition: true,
+        drop: 0,            // Wahrscheinlichkeit, dass ein Frame verloren geht
+        seed: 1,            // damit Verluste wiederholbar sind
+        pending: [0x15, 0x46], // diese Module melden sich erst mit "Antwort folgt"
+        gatewayList: true,  // false: Verzeichnis wird verweigert, es muss gesucht werden
+        idleClose: 2000,    // ms ohne Verkehr, bis ein Steuergerät den Kanal schließt
+        virtual: false,     // true: nicht wirklich warten
+        many: false,        // true: 40 Fehler in der Zentralelektrik, für lange Antworten
+      }, options);
+      this.modules = MODULES.map((def) => new Module(this, def));
+      if (this.opt.many) this.modules.find((m) => m.number === 0x09).dtcs = Array.from({ length: 40 }, (_, i) => [1490 + i, i % 3 ? 0x24 : 0x6a]);
+      this.forbidden = [];  // jede Anfrage, die etwas verändert hätte
+      this.requests = [];   // jede vollständige KWP2000-Anfrage
+      this.frames = [];     // Busmitschnitt, begrenzt
+      this.commands = [];   // Befehle an den Adapter, begrenzt
+      this.stats = { repeats: 0, closedByModule: 0, idleClosed: 0, setupExpired: 0, sequenceErrors: 0, badLength: 0, unclosed: 0, stopped: 0, missed: 0 };
+      this.time = 0;        // Uhr des Busses
+      this.events = [];
+      this.listen = null;
+      this.input = '';
+      this.last = '';
+      this.job = null;
+      this.closed = false;
+      this.start = performance.now();
+      this.virtualNow = 0;
+      this.obd = { stored: [0x02, 0x99], waiting: [0x04, 0x01] };
+      this._reset();
+    }
+
+    // ---------- Schnittstelle wie BleTransport ----------
+
+    write(text) {
+      if (this.closed) return Promise.reject(new Error('Simulator ist geschlossen.'));
+      if (this.opt.virtual) this._input(text);
+      else setTimeout(() => this._input(text), this.opt.latency);
+      return Promise.resolve();
+    }
+
+    close() {
+      this.closed = true;
+      this.ondata = null;
+      if (this.job) this.job.dead = true;
+    }
+
+    // Adapter wird abgezogen
+    unplug() {
+      this.close();
+      if (this.onclose) this.onclose();
+    }
+
+    // Für Wartezeiten der App, damit sie auch mit virtueller Uhr zählen
+    get clock() {
+      return {
+        now: () => this._now(),
+        sleep: (ms) => (this.opt.virtual ? Promise.resolve(void (this.virtualNow += ms)) : new Promise((r) => setTimeout(r, ms))),
+      };
+    }
+
+    _now() { return this.opt.virtual ? this.virtualNow : performance.now() - this.start; }
+
+    _later(ms, fn) {
+      const job = { dead: false };
+      const run = () => { if (!job.dead) fn(); };
+      if (this.opt.virtual) {
+        // setTimeout wird in Hintergrund-Tabs stark gebremst, MessageChannel nicht
+        const { port1, port2 } = new MessageChannel();
+        port1.onmessage = () => { port1.close(); run(); };
+        port2.postMessage(0);
+      } else setTimeout(run, ms);
+      return job;
+    }
+
+    _input(text) {
+      if (this.closed) return;
+      if (this.job) {
+        // Jedes Zeichen während einer laufenden Abfrage bricht sie ab.
+        this.job.dead = true;
+        this.job = null;
+        this.input = '';
+        this.stats.stopped++;
+        this._deliver('STOPPED', this._now());
+        return;
+      }
+      this.input += text;
+      const end = this.input.indexOf('\r');
+      if (end < 0) return;
+      const line = this.input.slice(0, end).replace(/[\s\0]/g, '').toUpperCase();
+      this.input = '';
+      const arrival = this.opt.virtual ? this.virtualNow + this.opt.latency + 1 : this._now();
+      const cmd = line || this.last;
+      this.last = cmd;
+      this.commands.push(cmd);
+      if (this.commands.length > 5000) this.commands.shift();
+      this._runUntil(arrival);
+      const echo = this.echo ? line + '\r' : '';
+      const { text: reply, done } = this._execute(cmd, Math.max(arrival, this.time));
+      this._deliver(echo + reply, done);
+    }
+
+    _deliver(reply, done) {
+      const out = (reply ? reply + '\r\r>' : '\r>').replace(/\r/g, this.linefeed ? '\r\n' : '\r');
+      this.job = this._later(done - this._now() + this.opt.latency, () => {
+        this.job = null;
+        this.virtualNow = Math.max(this.virtualNow, done + this.opt.latency);
+        for (let i = 0; i < out.length && this.ondata; i += 20) this.ondata(out.slice(i, i + 20));
+      });
+    }
+
+    // ---------- Bus ----------
+
+    _schedule(ms, fn) {
+      const ev = { t: this.time + ms, fn, dead: false };
+      let i = this.events.length;
+      while (i && this.events[i - 1].t > ev.t) i--;
+      this.events.splice(i, 0, ev);
+      return ev;
+    }
+
+    _step() {
+      const ev = this.events.shift();
+      this.time = Math.max(this.time, ev.t);
+      if (!ev.dead) ev.fn();
+    }
+
+    _runUntil(t) {
+      while (this.events.length && this.events[0].t <= t) this._step();
+      this.time = Math.max(this.time, t);
+    }
+
+    _lost() {
+      this.seed = (Math.imul(this.seed, 1103515245) + 12345) & 0x7fffffff;
+      return this.seed / 0x7fffffff < this.opt.drop;
+    }
+
+    _record(dir, id, data, note) {
+      this.frames.push(`${this.time.toFixed(0)} ${dir} ${hex(id, 3)} ${data.map((b) => hex(b)).join(' ')}${note ? ' ' + note : ''}`);
+      if (this.frames.length > 5000) this.frames.shift();
+    }
+
+    _accepts(id) {
+      if (this.cra) return hex(id, 3).split('').every((c, i) => this.cra[i] === 'X' || this.cra[i] === c);
+      if (this.cf != null || this.cm != null) {
+        const mask = this.cm == null ? 0x7ff : this.cm;
+        return (id & mask) === ((this.cf || 0) & mask);
+      }
+      return id >= 0x7e8 && id <= 0x7ef;
+    }
+
+    _toTester(id, data) {
+      const w = this.listen;
+      if (this.opt.drop && this._lost()) { this._record('<-', id, data, 'verloren'); return; }
+      if (!w || !this._accepts(id)) {
+        this.stats.missed++;
+        this._record('<-', id, data, w ? 'gefiltert' : 'niemand hört zu');
+        return;
+      }
+      this._record('<-', id, data);
+      w.lines.push(this._line(hex(id, 3), data));
+      w.deadline = this.time + w.window; // das Fenster beginnt mit jedem Frame neu
+      if (w.count && w.lines.length >= w.count) w.full = true;
+    }
+
+    _toCar(id, data) {
+      if (this.opt.drop && this._lost()) { this._record('->', id, data, 'verloren'); return; }
+      this._record('->', id, data);
+      if (id === 0x200) {
+        // Eine auf 8 Byte aufgefüllte Anfrage wird ignoriert.
+        if (data.length !== 7 || data[1] !== 0xc0 || data[6] !== 0x01) return;
+        const module = this.modules.find((m) => m.addr === data[0]);
+        if (!module) return;
+        for (const m of this.modules) {
+          if (m.ch && m !== module) { this.stats.unclosed++; m.ch = null; }
+        }
+        module.setup(data);
+      } else if (id === 0x740) {
+        const module = this.modules.find((m) => m.ch);
+        if (module) module.receive(data);
+      }
+    }
+
+    _line(header, bytes) {
+      const parts = bytes.map((b) => hex(b));
+      if (this.headers) parts.unshift(...(this.dlc && header.length === 3 ? [header, String(bytes.length)] : [header]));
+      return parts.join(this.spaces ? ' ' : '');
+    }
+
+    // ---------- AT-Befehle ----------
+
+    _reset() {
+      this.seed = this.seed || this.opt.seed;
+      Object.assign(this, {
+        echo: true, linefeed: false, spaces: true, headers: false, dlc: false, responses: true,
+        protocol: '0', auto: true, connected: false, adaptive: 1, st: 0x32, caf: true, variable: false,
+        header: null, cra: null, cf: null, cm: null, pb: [0xe0, 0x04],
+      });
+    }
+
+    _execute(cmd, t) {
+      if (cmd.startsWith('AT')) {
+        const [text, ms] = this._at(cmd.slice(2));
+        this._runUntil(t + ms);
+        return { text, done: this.time };
+      }
+      if (!/^[0-9A-F]+$/.test(cmd)) return { text: '?', done: t + 2 };
+      return this._request(cmd, t);
+    }
+
+    _at(c) {
+      const ok = ['OK', 3];
+      const unknown = ['?', 3];
+      let m;
+      if (c === 'Z' || c === 'WS') { this._reset(); return ['\r\rELM327 v1.5', c === 'Z' ? 900 : 60]; }
+      if (c === 'D') { const e = this.echo; this._reset(); this.echo = e; return ok; }
+      if (c === 'I') return ['ELM327 v1.5', 3];
+      if (c === '@1') return ['OBDII to RS232 Interpreter', 3];
+      if (c === 'RV') return [this.opt.ignition ? '12.4V' : '12.1V', 5];
+      if ((m = /^([ELSHDR])([01])$/.exec(c))) {
+        this[{ E: 'echo', L: 'linefeed', S: 'spaces', H: 'headers', D: 'dlc', R: 'responses' }[m[1]]] = m[2] === '1';
+        return ok;
+      }
+      if ((m = /^AT([012])$/.exec(c))) { this.adaptive = +m[1]; return ok; }
+      if ((m = /^ST([0-9A-F]{1,2})$/.exec(c))) { this.st = parseInt(m[1], 16) || 0x32; return ok; }
+      if ((m = /^CAF([01])$/.exec(c))) { this.caf = m[1] === '1'; return ok; }
+      if ((m = /^V([01])$/.exec(c))) {
+        if (!this.opt.atv1) return unknown;
+        this.variable = m[1] === '1';
+        return ok;
+      }
+      if ((m = /^(?:SP|TP)(A?)([0-9A-C])$/.exec(c)) || (m = /^(?:SP|TP)()(A)$/.exec(c))) {
+        this.protocol = m[2];
+        this.auto = m[2] === '0' || m[1] === 'A';
+        this.connected = false;
+        return ok;
+      }
+      if (c === 'DPN') return [(this.auto ? 'A' : '') + this.protocol, 3];
+      if (c === 'DP') return [(this.auto ? 'AUTO' : 'PROTOCOL ' + this.protocol), 3];
+      if (c === 'PC') { this.connected = false; return ok; }
+      if ((m = /^PB([0-9A-F]{2})([0-9A-F]{2})$/.exec(c))) { this.pb = [parseInt(m[1], 16), parseInt(m[2], 16)]; return ok; }
+      if ((m = /^SH([0-9A-F]{3}|[0-9A-F]{6})$/.exec(c))) { this.header = m[1]; return ok; }
+      if ((m = /^CRA([0-9A-FX]{3})?$/.exec(c))) { this.cra = m[1] || null; if (!m[1]) this.cf = this.cm = null; return ok; }
+      if (c === 'AR') { this.cra = this.cf = this.cm = null; return ok; }
+      if ((m = /^C([FM])([0-9A-F]{3})$/.exec(c))) { this[m[1] === 'F' ? 'cf' : 'cm'] = parseInt(m[2], 16); return ok; }
+      if (/^(KW[01]|AL|NL|BI|FE|M[01]|IB(10|96)|IIA[0-9A-F]{2}|S[WI][0-9A-F]{0,2}|WM[0-9A-F]*|FCS[MHD][0-9A-F]*|CP[0-9A-F]{2})$/.test(c)) return ok;
+      return unknown;
+    }
+
+    // ---------- Anfragen ans Auto ----------
+
+    _request(cmd, t) {
+      const count = cmd.length % 2 ? parseInt(cmd.slice(-1), 16) : 0;
+      const data = toBytes(cmd.slice(0, cmd.length - (cmd.length % 2)));
+      const wait = (text, ms) => { this._runUntil(t + ms); return { text, done: this.time }; };
+      const p = this.protocol;
+      if (!data.length) return wait('?', 2);
+      if (p === '0') return wait('SEARCHING...\rUNABLE TO CONNECT', 6000);
+      if (p === '3' || p === '4' || p === '5') return this._klineRequest(data, count, t, wait);
+      if (p === '6' || p === 'B') return this._canRequest(data, count, t, wait);
+      if (p === '7') return wait(this.opt.ignition ? 'NO DATA' : 'CAN ERROR', this.st * 4.096);
+      if (p === '8' || p === '9' || p === 'A' || p === 'C') return wait('CAN ERROR', 120);
+      return wait('NO DATA', this.st * 4.096);
+    }
+
+    _canRequest(data, count, t, wait) {
+      const user = this.protocol === 'B';
+      if (user && (this.pb[1] !== 0x01 || !(this.pb[0] & 0x80))) return wait('CAN ERROR', 120);
+      if (!this.opt.ignition) return wait('CAN ERROR', 120);
+      const format = user ? (this.pb[0] & 15) === 1 && this.caf : this.caf;
+      if (data.length > (format ? 7 : 8)) return wait('?', 2);
+      const variable = user ? !!(this.pb[0] & 0x40) || this.variable : this.variable;
+      const frame = format ? [data.length, ...data] : data.slice();
+      while (!variable && frame.length < 8) frame.push(0);
+
+      this._runUntil(t + 1);
+      // Mit angepasster Wartezeit hört der Adapter kürzer zu als mit ATST eingestellt.
+      const full = this.st * 4.096;
+      const window = this.adaptive ? Math.min(full, 24) : full;
+      const w = { lines: [], window, deadline: this.time + window, count, full: false };
+      const header = parseInt((this.header || '7DF').slice(-3), 16) & 0x7ff;
+      if (this.responses) this.listen = w;
+      if (this.opt.vw) this._toCar(header, frame);
+      if (!this.responses) return { text: '', done: this.time };
+      while (!w.full && this.events.length && this.events[0].t <= w.deadline) this._step();
+      this.listen = null;
+      if (!w.full) this._runUntil(w.deadline);
+      return { text: w.lines.length ? w.lines.join('\r') : 'NO DATA', done: this.time };
+    }
+
+    _klineRequest(data, count, t, wait) {
+      const slow = this.protocol !== '5';
+      const works = this.opt.kline === 'slow' && this.opt.ignition && this.protocol === '4';
+      if (!works) return wait(`BUS INIT: ${slow ? '...' : ''}ERROR`, slow ? 2600 : 400);
+      let prefix = '';
+      let ms = 0;
+      if (!this.connected) { this.connected = true; prefix = 'BUS INIT: ...OK\r'; ms = 2600; }
+      // Ein für den CAN-Bus gesetzter Kopf gilt weiter, bis er zurückgesetzt wird.
+      const messages = !this.header || /^C.33F1$/.test(this.header) ? this._obd(data) : [];
+      const shown = count ? messages.slice(0, count) : messages;
+      const lines = shown.map((d) => {
+        if (!this.headers) return this._line('', d);
+        const all = [0x80 | d.length, 0xf1, 0x10, ...d];
+        all.push(all.reduce((s, b) => s + b, 0) & 255);
+        return all.map((b) => hex(b)).join(this.spaces ? ' ' : '');
+      });
+      ms += 70 + 35 * shown.length + (count && shown.length === count ? 0 : this.adaptive ? 60 : this.st * 4.096);
+      return wait(prefix + (lines.length ? lines.join('\r') : 'NO DATA'), ms);
+    }
+
+    // Genormtes OBD2 über die K-Leitung
+    _obd(q) {
+      const [mode, pid] = q;
+      const pack = (sid, codes) => [[sid, ...codes, 0, 0, 0, 0, 0, 0].slice(0, 7)];
+      if (mode === 0x03) return pack(0x43, this.obd.stored);
+      if (mode === 0x07) return pack(0x47, this.obd.waiting);
+      if (mode === 0x04) {
+        this.forbidden.push({ module: 'OBD', request: '04' });
+        this.obd = { stored: [], waiting: [] };
+        return [[0x44]];
+      }
+      if (mode === 0x09 && pid === 0x02) {
+        const vin = [0, 0, 0, ...chars('WVWZZZ1KDEMO00001')];
+        return [0, 1, 2, 3, 4].map((i) => [0x49, 0x02, i + 1, ...vin.slice(i * 4, i * 4 + 4)]);
+      }
+      if (mode !== 0x01) return [];
+      const v = this._engine();
+      const word = (n) => [(n >> 8) & 255, n & 255].map(Math.floor);
+      const pids = {
+        0x01: [this.obd.stored.length ? 0x81 : 0, 0, 0, 0], 0x04: [v.load * 2.55], 0x05: [v.coolant + 40], 0x0b: [v.boost / 10],
+        0x0c: word(Math.round(v.rpm * 4)), 0x0d: [0], 0x0f: [21 + 40], 0x10: word(Math.round(v.air * v.rpm / 30000 * 100)), 0x1c: [6],
+      };
+      if (pid === 0x00) {
+        const bits = [0, 0, 0, 0];
+        for (const k of Object.keys(pids)) bits[(k - 1) >> 3] |= 128 >> ((k - 1) & 7);
+        return [[0x41, 0x00, ...bits]];
+      }
+      return pids[pid] ? [[0x41, pid, ...pids[pid].map((b) => Math.max(0, Math.min(255, Math.floor(b))))]] : [];
+    }
+
+    // ---------- Motorwerte ----------
+
+    _engine() {
+      const t = this.time / 1000;
+      const gas = Math.max(0, Math.sin(t / 3)) ** 2;
+      return {
+        rpm: 840 + gas * 1500 + 8 * Math.sin(t * 5), load: 18 + gas * 60, coolant: Math.min(90, 60 + t / 5),
+        boostTarget: 1010 + gas * 900, boost: 1005 + gas * 780, fuel: 5 + gas * 25, air: 260 + gas * 420, airTarget: 270 + gas * 430, egr: 60 - gas * 50, t,
+      };
+    }
+
+    // Messwertblöcke des Motors: je Feld Formelnummer, a, b
+    _block(n) {
+      const v = this._engine();
+      const byte = (x) => Math.max(0, Math.min(255, Math.round(x)));
+      const rpm = [1, 60, byte(v.rpm / 12)];                      // a*b/5
+      const mbar = (x) => [18, 250, byte(x / 10)];                // a*b*0,04
+      const air = (x) => [49, 160, byte(x / 4)];                  // a*b/40
+      const percent = (x) => [23, 100, byte((x * 256) / 100)];    // a*b/256
+      const balance = (x) => [51, 10, byte(128 + (x * 255) / 10)]; // a*(b-128)/255
+      return {
+        1: [rpm, [39, 100, byte((v.fuel * 256) / 100)], [30, 12, byte(4 + v.fuel / 4)], [26, 50, byte(50 + v.coolant)]],
+        3: [rpm, air(v.airTarget), air(v.air), percent(v.egr)],
+        11: [rpm, mbar(v.boostTarget), mbar(v.boost), percent(35 + v.load / 3)],
+        13: [balance(0.2 * Math.sin(v.t)), balance(-0.3), balance(0.4 + 0.1 * Math.sin(v.t * 2)), balance(-0.25)],
+      }[n];
+    }
+  }
+
+  root.GolfSim = GolfSim;
+})(window);

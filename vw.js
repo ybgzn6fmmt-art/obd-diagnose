@@ -1,0 +1,384 @@
+// Steuergeräte des VW-Konzerns (etwa 2004 bis 2010): KWP2000 über das VW-Transportprotokoll TP 2.0.
+// Beschreibung: https://jazdw.net/tp20. Zeitverhalten am echten Auto: kyle799/obd2tool, ADR-0024 und F25.
+// Dieses Modul liest nur. Was gesendet werden darf, steht in isRead().
+(function (root) {
+  'use strict';
+
+  const SETUP_ID = 0x200;
+  const RX_ID = 0x300;
+  const USUAL_TX = 0x740; // darauf wollen die Steuergeräte üblicherweise angesprochen werden
+  const GATEWAY = 0x1f; // Adresse im Protokoll, in VCDS ist es Nummer 19
+  const PARAMS = [0xa0, 0x0f, 0x8a, 0xff, 0x4a, 0xff];
+  const PARAMS_ANSWER = [0xa1, 0x0f, 0x8a, 0xff, 0x4a, 0xff];
+  const WAIT = '0C'; // Hörfenster des Adapters, 12 x 4 ms. Länger, und die Bestätigung käme zu spät.
+  const POLLS = 40;
+  // Unbestätigte Nachrichten kommen im Abstand von 100 ms dreimal. Bei 150 ms zwischen zwei Nachfragen
+  // liegt mindestens eine davon in einem Hörfenster, bei 100 ms könnten alle drei in die Pausen fallen.
+  const POLL_EVERY = 150;
+  const CLOCK = { now: () => performance.now(), sleep: (ms) => new Promise((r) => setTimeout(r, ms)) };
+
+  const hex = (bytes) => bytes.map((b) => b.toString(16).toUpperCase().padStart(2, '0')).join('');
+
+  function isRead(p) {
+    const [a, b, c, d] = p;
+    if (p.length === 2) return (a === 0x10 && b === 0x89) || (a === 0x1a && [0x91, 0x9b, 0x9f].includes(b)) || a === 0x21;
+    return p.length === 4 && a === 0x18 && (b === 0 || b === 2) && c === 0xff && d === 0;
+  }
+
+  // Störung auf dem Kanal: ein neuer Versuch auf einem frischen Kanal kann helfen.
+  class ChannelError extends Error {}
+  // Das Steuergerät hat geantwortet und lehnt ab.
+  class RefusedError extends Error {
+    constructor(code) {
+      super(REFUSALS[code] || `Das Steuergerät lehnt ab (Grund ${hex([code])}).`);
+      this.code = code;
+    }
+  }
+  const REFUSALS = {
+    0x11: 'Das Steuergerät kennt diese Abfrage nicht.',
+    0x12: 'Diesen Messwertblock gibt es hier nicht.',
+    0x22: 'Das Steuergerät lässt die Abfrage gerade nicht zu.',
+    0x31: 'Diesen Messwertblock gibt es hier nicht.',
+    0x33: 'Das Steuergerät verlangt eine Anmeldung.',
+  };
+
+  const text = (bytes) => bytes.filter((b) => b >= 32 && b < 127).map((b) => String.fromCharCode(b)).join('').replace(/\s+/g, ' ').trim();
+
+  function parseIdent(d) {
+    return { part: text(d.slice(0, 12)), component: text(d.slice(26)) };
+  }
+
+  function parseCodes(d) {
+    const codes = [];
+    for (let i = 1; i + 2 < d.length && codes.length < d[0]; i += 3) codes.push({ code: d[i] * 256 + d[i + 1], status: d[i + 2] });
+    return codes.length === d[0] ? codes : null;
+  }
+
+  // Liste des Gateways: Längenbyte (zählt sich mit), dann je vier Byte Nummer, Adresse, unbekannt, Status.
+  function parseModuleList(d) {
+    const list = d.slice(1, d[0]);
+    const found = [];
+    for (let i = 0; i + 3 < list.length; i += 4) {
+      const [number, address, , status] = list.slice(i, i + 4);
+      if (status && address !== 0x13 && number) found.push({ number, address }); // 0x13: Platzhalter, kein Gerät
+    }
+    return found;
+  }
+
+  class VwBus {
+    constructor(elm, clock = CLOCK) {
+      this.elm = elm;
+      this.clock = clock;
+      this.sentAt = 0;
+      this.header = null;
+      this.channel = null;
+      this.useCount = true;
+      this.careful = new Set(); // Adressen, bei denen schon Teile verloren gingen
+      this.bursts = false; // Steuergerät schickt trotz Bitte um Einzelbestätigung mehrere am Stück
+      this.queue = Promise.resolve();
+    }
+
+    _exclusive(work) {
+      const result = this.queue.then(work);
+      this.queue = result.catch(() => {});
+      return result;
+    }
+
+    // ---------- Rohe CAN-Nachrichten ----------
+
+    async _at(cmd) { return /OK/i.test(await this.elm.send(cmd)); }
+
+    // variant 0: am Audi Q7 erprobt, dazu ein weiter Filter, der bei Bluetooth Zeit spart.
+    // variant 1: Weg von VAG Blocks, für Adapter, die ATV1 nicht oder nur scheinbar können.
+    async _configure(variant) {
+      this.wide = variant === 0;
+      this.header = this.filter = null;
+      if (variant === 0) {
+        await this._at('ATSP6');
+        if (!(await this._at('ATV1'))) return false;
+      } else if (!(await this._at('ATPBC001')) || !(await this._at('ATSPB'))) {
+        return false;
+      }
+      await this._at('ATCAF0');
+      await this._at('ATAT0');
+      await this._at('ATST' + WAIT);
+      if (this.wide) this.wide = (await this._at('ATCF200')) && (await this._at('ATCM600'));
+      return true;
+    }
+
+    async _raw(id, bytes, count) {
+      if (this.header !== id) {
+        await this.elm.send('ATSH' + id.toString(16).toUpperCase());
+        this.header = id;
+      }
+      // Ohne Antwortzähler würde jede Wiederholung der Aufbauantwort das Hörfenster verlängern, bis das
+      // Steuergerät aufgibt. Dann wird sie ausgefiltert, und erst die Antwort auf A0 zeigt, ob jemand da ist.
+      const listen = id === SETUP_ID && this.useCount ? SETUP_ID + bytes[0] : RX_ID;
+      if (!(this.wide && this.useCount) && this.filter !== listen) {
+        await this.elm.send('ATCRA' + listen.toString(16).toUpperCase());
+        this.filter = listen;
+      }
+      this.sentAt = this.clock.now();
+      const reply = (await this.elm.send(hex(bytes) + (count && this.useCount ? count : ''))).toUpperCase();
+      if (reply.includes('?')) {
+        if (count && this.useCount) {
+          this.useCount = false;
+          return this._raw(id, bytes);
+        }
+        throw new ChannelError('Der Adapter versteht einen nötigen Befehl nicht.');
+      }
+      if (/CAN ERROR|UNABLE TO CONNECT|BUS ERROR|BUS BUSY/.test(reply)) {
+        const e = new ChannelError('Keine Verbindung zum Datenbus. Ist die Zündung an und sitzt der Adapter fest?');
+        e.bus = true;
+        throw e;
+      }
+      return reply.split(/[\r\n]+/).map((l) => l.replace(/[\s\0]/g, ''))
+        .filter((l) => /^[0-9A-F]{5,19}$/.test(l) && l.length % 2)
+        .map((l) => ({ id: parseInt(l.slice(0, 3), 16), data: l.slice(3).match(/../g).map((b) => parseInt(b, 16)) }))
+        .filter((f) => f.id === listen);
+    }
+
+    // ---------- Kanal ----------
+
+    async _open(address, tries = 3) {
+      if (this.channel && this.channel.address === address) return;
+      await this._close();
+      let problem = null;
+      for (let i = 0; i < tries; i++) {
+        const answer = (await this._raw(SETUP_ID, [address, 0xc0, 0x00, 0x10, 0x00, 0x03, 0x01], 1))[0];
+        let tx = USUAL_TX;
+        if (this.useCount) {
+          if (!answer || answer.data.length < 7) continue;
+          const d = answer.data;
+          if (d[1] !== 0xd0) throw new ChannelError('Das Steuergerät nimmt gerade keine Verbindung an.');
+          if ((d[2] | ((d[3] & 15) << 8)) !== RX_ID || d[3] >> 4 || d[5] >> 4) throw new ChannelError('Unerwartete Antwort beim Verbindungsaufbau.');
+          tx = d[4] | ((d[5] & 15) << 8);
+        }
+        // Das Gerät wiederholt seine Antwort nur rund 200 ms lang, bis dahin muss A0 da sein.
+        // Das zweite Byte sagt, nach wie vielen Nachrichten es auf unsere Bestätigung warten soll.
+        const careful = this.careful.has(address);
+        const params = await this._raw(tx, careful ? [0xa0, 1, ...PARAMS.slice(2)] : PARAMS);
+        if (params.some((f) => f.data[0] === 0xa1)) {
+          // single: Jede Nachricht wird einzeln bestätigt. Der Adapter muss dann nicht auf weitere warten.
+          this.channel = { address, tx, send: 0, receive: 0, session: false, single: careful && !this.bursts };
+          return;
+        }
+        if (this.useCount) problem = 'Der Verbindungsaufbau hat zu lange gedauert.';
+        await this._raw(tx, [0xa8]);
+      }
+      const e = new ChannelError(problem || 'Das Steuergerät antwortet nicht.');
+      e.silent = !problem;
+      throw e;
+    }
+
+    async _close() {
+      const c = this.channel;
+      this.channel = null;
+      if (c && !this.elm.closed) await this._raw(c.tx, [0xa8]).catch(() => {});
+    }
+
+    // Sammelt eine vollständige Nachricht ein und bestätigt sie.
+    async _receive(frames) {
+      const c = this.channel;
+      let data = [];
+      let length = null;
+      let polls = 0;
+      let silent = 0;
+      const pending = c.early.concat(frames);
+      c.early = [];
+      for (;;) {
+        while (pending.length) {
+          const d = pending.shift().data;
+          const kind = d[0] >> 4;
+          if (d[0] === 0xa8) {
+            this.channel = null;
+            throw new ChannelError('Das Steuergerät hat die Verbindung beendet.');
+          }
+          if (d[0] === 0xa3) { pending.push(...await this._raw(c.tx, PARAMS_ANSWER)); continue; }
+          if (kind > 3) continue; // Bestätigungen und Antworten auf Verbindungstests
+          const seq = d[0] & 15;
+          const wantsAck = kind < 2;
+          if (kind === 2 && c.single) {
+            this.bursts = true;
+            c.single = false;
+          }
+          const behind = (c.receive - seq) & 15;
+          if (behind) {
+            if (behind > 8) throw new ChannelError('Ein Teil der Antwort ging verloren.');
+            // Wiederholung, weil unsere Bestätigung zu spät kam: noch einmal bestätigen, nicht doppelt zählen.
+            if (wantsAck) pending.push(...await this._raw(c.tx, [0xb0 | c.receive], c.single && 1));
+            continue;
+          }
+          c.receive = (c.receive + 1) & 15;
+          if (length === null) {
+            length = ((d[1] << 8) | d[2]) & 0x7fff;
+            data = d.slice(3);
+          } else {
+            data.push(...d.slice(1));
+          }
+          if (wantsAck) pending.push(...await this._raw(c.tx, [0xb0 | c.receive], c.single && 1));
+          if (kind & 1) {
+            if (data.length < length) throw new ChannelError('Ein Teil der Antwort ging verloren.');
+            c.early = pending; // die nächste Nachricht kann schon begonnen haben
+            return data.slice(0, length);
+          }
+        }
+        if (++polls > POLLS) throw new ChannelError('Das Steuergerät hat nicht rechtzeitig geantwortet.');
+        const early = this.sentAt + POLL_EVERY - this.clock.now();
+        if (early > 0) await this.clock.sleep(early);
+        const heard = await this._raw(c.tx, [0xa3], c.single && 2); // Antwort auf A3 und eine Nachricht
+        silent = heard.length ? 0 : silent + 1;
+        if (silent > 3) throw new ChannelError('Das Steuergerät antwortet nicht mehr.');
+        pending.push(...heard);
+      }
+    }
+
+    async _exchange(payload) {
+      const c = this.channel;
+      c.early = [];
+      const frame = [0x10 | c.send, 0, payload.length, ...payload];
+      c.send = (c.send + 1) & 15;
+      let message = await this._receive(await this._raw(c.tx, frame, c.single && 2)); // Bestätigung und eine Nachricht
+      for (let i = 0; i < 20; i++) {
+        if (message[0] === payload[0] + 0x40) return message.slice(1);
+        if (message[0] === 0x7f && message[2] !== 0x78) throw new RefusedError(message[2]);
+        message = await this._receive([]); // 78: Antwort kommt noch
+      }
+      throw new ChannelError('Das Steuergerät hat nicht rechtzeitig geantwortet.');
+    }
+
+    async _request(address, payload, session) {
+      if (!isRead(payload)) throw new Error('Diese App liest nur, der Befehl ist gesperrt.');
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await this._open(address);
+          if (session && !this.channel.session) {
+            await this._exchange([0x10, 0x89]);
+            this.channel.session = true;
+          }
+          return await this._exchange(payload);
+        } catch (e) {
+          if (!(e instanceof ChannelError) || this.elm.closed || e.silent || attempt === 2) throw e;
+          if (this.channel) this.careful.add(address);
+          await this._close();
+        }
+      }
+    }
+
+    // Manche Geräte antworten erst in einer Diagnosesitzung. Die endet mit dem Kanal von selbst.
+    async _read(address, payload) {
+      const open = this.channel && this.channel.address === address && this.channel.session;
+      try {
+        return await this._request(address, payload, open);
+      } catch (e) {
+        if (!(e instanceof RefusedError) || open) throw e;
+        try {
+          return await this._request(address, payload, true);
+        } catch (second) {
+          throw second instanceof RefusedError ? e : second;
+        }
+      }
+    }
+
+    // ---------- Für die Oberfläche ----------
+
+    start() {
+      return this._exclusive(async () => {
+        let problem = null;
+        for (const variant of [0, 1]) {
+          if (!(await this._configure(variant))) continue;
+          for (const address of [GATEWAY, 0x01]) {
+            try {
+              await this._open(address);
+              await this._close();
+              return;
+            } catch (e) {
+              if (!(e instanceof ChannelError) || this.elm.closed) throw e;
+              if (!problem || e.bus || !e.silent) problem = e;
+              if (e.bus) break;
+            }
+          }
+        }
+        if (!problem) throw new Error('Dieser Adapter kann das VW-Protokoll nicht.');
+        throw new Error(problem.silent
+          ? 'Kein Steuergerät antwortet über das VW-Protokoll. Ist die Zündung an?'
+          : problem.message);
+      });
+    }
+
+    // Liefert null, wenn stopped() die Suche beendet hat.
+    modules(onStep = () => {}, stopped = () => false) {
+      return this._exclusive(async () => {
+        onStep('Verbaute Steuergeräte werden abgefragt …');
+        let list = [];
+        try {
+          list = parseModuleList((await this._read(GATEWAY, [0x1a, 0x9f])).slice(1));
+        } catch (e) {
+          if (this.elm.closed || !(e instanceof ChannelError || e instanceof RefusedError)) throw e;
+        }
+        await this._close();
+        if (list.length) {
+          if (!list.some((m) => m.address === GATEWAY)) list.push({ number: 0x19, address: GATEWAY });
+          return list.sort((a, b) => a.number - b.number);
+        }
+        // Ohne Liste jede Adresse anklopfen. Die VCDS-Nummer ist dann nur bei diesen bekannt.
+        const known = { 0x01: 0x01, 0x02: 0x02, 0x03: 0x03, 0x1f: 0x19 };
+        for (let address = 1; address < 0x80; address++) {
+          if (stopped()) return null;
+          onStep(`Steuergeräte werden gesucht, ${Math.round((address / 0x7f) * 100)} %`);
+          try {
+            await this._open(address, 1);
+            await this._close();
+          } catch (e) {
+            if (this.elm.closed || !(e instanceof ChannelError)) throw e;
+            if (e.silent) continue;
+          }
+          list.push({ number: known[address] || null, address });
+        }
+        return list;
+      });
+    }
+
+    readModule(module) {
+      return this._exclusive(async () => {
+        const result = { part: '', component: '', codes: null, error: null };
+        const attempt = async (work) => {
+          try {
+            return await work();
+          } catch (e) {
+            if (this.elm.closed || !(e instanceof ChannelError || e instanceof RefusedError)) throw e;
+            return e;
+          }
+        };
+        const ident = await attempt(() => this._read(module.address, [0x1a, 0x9b]));
+        if (Array.isArray(ident)) Object.assign(result, parseIdent(ident.slice(1)));
+        let codes = ident;
+        if (!(ident instanceof ChannelError)) {
+          codes = await attempt(() => this._read(module.address, [0x18, 0x02, 0xff, 0x00]));
+          if (codes instanceof RefusedError) codes = await attempt(() => this._read(module.address, [0x18, 0x00, 0xff, 0x00]));
+        }
+        if (Array.isArray(codes)) {
+          result.codes = parseCodes(codes);
+          if (!result.codes) result.error = 'Die Fehlerliste kam unvollständig an.';
+        } else {
+          result.error = codes.message;
+        }
+        await this._close();
+        return result;
+      });
+    }
+
+    readBlock(module, number) {
+      return this._exclusive(async () => {
+        const d = (await this._read(module.address, [0x21, number])).slice(1);
+        const fields = [];
+        for (let i = 0; i + 2 < d.length; i += 3) fields.push({ id: d[i], a: d[i + 1], b: d[i + 2] });
+        return fields;
+      });
+    }
+
+    release() { return this._exclusive(() => this._close()); }
+  }
+
+  root.VW = { VwBus, isRead, parseIdent, parseCodes, parseModuleList };
+})(window);

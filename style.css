@@ -33,9 +33,9 @@ button {
   font: inherit; font-weight: 600; color: var(--ink); background: transparent;
   border: 1px solid var(--line); border-radius: 10px; min-height: 48px; padding: 10px 16px; cursor: pointer;
 }
-button:focus-visible, input:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
 button:disabled { opacity: .5; }
-#view-start > button, #clear, dialog button { display: block; width: 100%; margin-top: 10px; }
+#view-start > button, #clear, dialog button, .copy-log, #scan, #scan-stop, #copy-report, #block-retry { display: block; width: 100%; margin-top: 10px; }
 .main { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .quiet { border: 0; color: var(--accent); min-height: 44px; padding: 8px 0; white-space: nowrap; }
 .danger { color: var(--bad); border-color: currentColor; }
@@ -59,13 +59,15 @@ button:disabled { opacity: .5; }
 #codes .hint { margin-top: 18px; }
 #view-codes #clear { margin-top: 26px; }
 
-#tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(158px, 1fr)); gap: 10px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(158px, 1fr)); gap: 10px; }
 .tile { background: var(--panel); border-radius: 10px; padding: 12px 14px; min-width: 0; display: flex; flex-direction: column; }
 .tile .name { color: var(--soft); font-size: 15px; line-height: 1.25; flex: 1; }
 .tile .num { font-size: 32px; font-weight: 600; line-height: 1.2; font-variant-numeric: tabular-nums; margin-top: 4px; white-space: nowrap; }
 .tile .num small { font-size: 15px; font-weight: 400; color: var(--soft); }
 .tile svg { width: 100%; height: 30px; display: block; margin: 4px 0; overflow: visible; }
 .tile polyline { fill: none; stroke: var(--accent); stroke-width: 2; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
+.tile.text svg, .tile.text .range { display: none; }
+.tile.long .num { font-size: 21px; white-space: normal; overflow-wrap: anywhere; }
 .tile .range { color: var(--soft); font-size: 13px; font-variant-numeric: tabular-nums; }
 
 #picker { background: var(--panel); border-radius: 10px; padding: 4px 14px; margin-bottom: 14px; }
@@ -90,3 +92,60 @@ nav button:focus-visible { outline-offset: -4px; }
 dialog { border: 0; border-radius: 14px; padding: 20px; max-width: min(420px, calc(100vw - 32px)); background: var(--panel); color: var(--ink); }
 dialog::backdrop { background: rgb(0 0 0 / .55); }
 dialog h2 { font-size: 21px; }
+
+/* Auswahl des Fahrzeugs */
+fieldset { border: 0; margin: 0 0 18px; padding: 0; min-width: 0; }
+legend { padding: 0; margin-bottom: 8px; font-weight: 600; }
+#mode label { display: flex; gap: 12px; align-items: flex-start; background: var(--panel); padding: 13px 14px; cursor: pointer; }
+#mode label:first-of-type { border-radius: 10px 10px 0 0; }
+#mode label:last-of-type { border-radius: 0 0 10px 10px; border-top: 1px solid var(--line); }
+#mode input { width: 22px; height: 22px; margin: 1px 0 0; flex: none; accent-color: var(--accent); }
+#mode b, #mode small { display: block; }
+#mode b { font-weight: 600; }
+#mode small { color: var(--soft); font-size: 15px; }
+#faillog { margin-bottom: 22px; }
+#faillog .hint { margin: 8px 0 0; }
+
+/* VW: Steuergeräte */
+.soft { color: var(--soft); }
+.warn { color: var(--warn); }
+#scan-intro { margin: 10px 0 18px; }
+#scan-summary { margin: 14px 0; }
+#scan-progress { margin-top: 14px; }
+#scan-progress p { margin: 0 0 8px; }
+progress { width: 100%; height: 8px; accent-color: var(--accent); }
+#modules { margin-top: 18px; }
+#modules > .note { margin: 0; }
+.module { background: var(--panel); border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
+.module .head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.module h3 { margin: 0; font-size: 17px; min-width: 0; overflow-wrap: anywhere; }
+.module .head span { font-weight: 600; font-size: 15px; white-space: nowrap; }
+.module p { margin: 2px 0 0; overflow-wrap: anywhere; }
+.module p.soft, .module p.warn { font-size: 15px; }
+.module p.warn { margin-top: 10px; }
+.module ul { list-style: none; margin: 10px 0 0; padding: 0; }
+.module li { margin: 0; padding: 10px 0; border-top: 1px solid var(--line); display: grid; grid-template-columns: 4.6em minmax(0, 1fr); gap: 8px; }
+.module li:last-child { padding-bottom: 0; }
+.module li b { font-variant-numeric: tabular-nums; }
+.module li p:first-child { margin-top: 0; }
+
+/* VW: Messwerte */
+#block-form { margin: 14px 0; }
+#block-form label { display: block; color: var(--soft); font-size: 15px; margin: 12px 0 4px; }
+select, #block-number {
+  font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  min-height: 48px; padding: 10px 12px; width: 100%; min-width: 0;
+}
+select:disabled { opacity: .6; }
+.stepper { display: grid; grid-template-columns: 64px minmax(0, 1fr) 64px; gap: 10px; }
+.stepper button { font-size: 22px; line-height: 1; padding: 0; }
+#block-number { text-align: center; font-weight: 600; font-variant-numeric: tabular-nums; appearance: textfield; }
+#block-number::-webkit-inner-spin-button { appearance: none; margin: 0; }
+#block-note { margin: 0 0 14px; }
+#block-retry { margin: 0 0 14px; }
+#view-car .copy-log, #view-adapter .copy-log { margin-top: 18px; }
+
+textarea {
+  width: 100%; font: 13px/1.4 ui-monospace, Consolas, monospace; color: var(--ink); background: var(--bg);
+  border: 1px solid var(--line); border-radius: 10px; padding: 10px; resize: vertical;
+}

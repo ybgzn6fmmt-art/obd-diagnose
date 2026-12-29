@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="de">
+<meta charset="utf-8">
+<title>OBD Diagnose: VW-Tests</title>
+<pre id="out">Läuft …</pre>
+<script src="obd.js"></script>
+<script src="codes.js"></script>
+<script src="vwdata.js"></script>
+<script src="vw.js"></script>
+<script src="vwsim.js"></script>
+<script>
+(async () => {
+  const { Elm } = OBD;
+  const { VwBus } = VW;
+  const lines = []; let failed = 0;
+  const show = () => { document.getElementById('out').textContent = lines.join('\n'); };
+  const check = (name, ok, detail) => { if (!ok) failed++; lines.push((ok ? 'ok      ' : 'FEHLER  ') + name + (ok || detail == null ? '' : ': ' + detail)); show(); };
+  const eq = (name, got, want) => check(name, JSON.stringify(got) === JSON.stringify(want), `${JSON.stringify(got)} statt ${JSON.stringify(want)}`);
+  const message = (p) => p.then(() => 'kein Fehler', (e) => e.message);
+
+  const open = async (options, change) => {
+    const sim = new GolfSim({ virtual: true, many: true, ...options });
+    if (change) change(sim);
+    const elm = new Elm(sim);
+    await elm.reset();
+    return { sim, elm, bus: new VwBus(elm, sim.clock) };
+  };
+  // Vergleicht mit dem, was wirklich im Simulator gespeichert ist
+  const readAll = async ({ sim, bus }) => {
+    await bus.start();
+    const list = await bus.modules();
+    const n = { right: 0, wrong: 0, unread: 0, total: list.length };
+    for (const m of list) {
+      const real = sim.modules.find((x) => x.addr === m.address);
+      const res = await bus.readModule(m);
+      if (!real || !res.codes) { n.unread++; if (real || !res.error) n.lost = (n.lost || 0) + 1; continue; }
+      const same = JSON.stringify(res.codes.map((c) => [c.code, c.status])) === JSON.stringify(real.dtcs);
+      const ident = real.noIdent || !res.part || (res.part === real.part && res.component === real.text);
+      if (same && ident) n.right++; else n.wrong++;
+    }
+    return n;
+  };
+  const text = (n) => JSON.stringify(n);
+  const count = new GolfSim({ virtual: true }).modules.length;
+
+  try {
+    let car = await open();
+    let n = await readAll(car);
+    check('Alle Steuergeräte gelesen', n.right === count && !n.wrong && !n.lost, text(n));
+    check('Nicht erreichbares Gerät als nicht lesbar gemeldet', n.unread === 1, text(n));
+    eq('Nichts Veränderndes gesendet', car.sim.forbidden, []);
+    eq('Alle Kanäle ordentlich geschlossen', [car.sim.stats.unclosed, car.sim.stats.closedByModule, car.sim.stats.stopped], [0, 0, 0]);
+    check('Mitschnitt vorhanden', /> 1[0-9A-F]00041802FF00\n/.test(car.elm.logText()));
+
+    const list = await car.bus.modules();
+    const engine = list.find((m) => m.number === 1);
+    eq('Motor: Grunddaten-Block', (await car.bus.readBlock(engine, 1)).map((f) => f.id), [1, 39, 30, 26]);
+    const boost = await car.bus.readBlock(engine, 11);
+    check('Motor: Ladedruck plausibel', Math.abs(VWDATA.blockValue(boost[2].id, boost[2].a, boost[2].b).number - 1400) < 500);
+    eq('Unbekannter Block', await message(car.bus.readBlock(engine, 200)), 'Diesen Messwertblock gibt es hier nicht.');
+    for (let i = 0; i < 40; i++) await car.bus.readBlock(engine, 3);
+    check('40 Messwerte auf einem Kanal', car.sim.stats.idleClosed === 0 && car.sim.stats.closedByModule === 0);
+    await car.bus.release();
+    const both = await Promise.all([car.bus.readModule(engine), car.bus.readBlock(engine, 1)]);
+    check('Gleichzeitige Abfragen stören sich nicht', both[0].codes.length === 2 && both[1].length === 4);
+
+    for (const [name, options, change, unreadable = 0] of [
+      ['Adapter ohne ATV1', { atv1: false }],
+      ['Adapter, der ATV1 nur vortäuscht', {}, (s) => { const at = s._at.bind(s); s._at = (c) => (c === 'V1' ? ['OK', 3] : at(c)); }],
+      ['Adapter ohne Filter CF/CM', {}, (s) => { const at = s._at.bind(s); s._at = (c) => (/^C[FM][0-9A-F]{3}$/.test(c) ? ['?', 3] : at(c)); }],
+      ['Adapter ohne Antwortzähler', {}, (s) => { const rq = s._request.bind(s); s._request = (c, t) => (c.length % 2 ? { text: '?', done: t + 2 } : rq(c, t)); }],
+      ['Steuergeräte ohne Einzelbestätigung', { latency: 38 }, (s) => { for (const m of s.modules) { const rx = m.receive.bind(m); m.receive = (d) => rx(d[0] === 0xa0 ? [0xa0, 15, ...d.slice(2)] : d); } }, 2],
+      ...Array.from({ length: 22 }, (_, i) => 5 + 2 * i).map((latency) => [`Bluetooth mit ${latency} ms je Richtung`, { latency }]),
+      // Das Steuergerät wartet 100 ms auf jede Bestätigung, ab hier kommt sie auch im besten Fall zu spät.
+      ['Bluetooth an der Grenze des Protokolls, nichts Falsches', { latency: 49 }, null, 2],
+      ['Alle Geräte antworten verzögert', { pending: [1, 3, 8, 9, 0x15, 0x17, 0x19, 0x42, 0x44, 0x46, 0x52, 0x56] }],
+      ['Ohne Verzeichnis des Gateways', { gatewayList: false }],
+    ]) {
+      car = await open(options, change);
+      try { n = await readAll(car); } catch (e) { n = { right: 0, error: e.message }; }
+      check(name, n.right >= count - unreadable && !n.wrong && (n.lost || 0) <= unreadable, text(n));
+    }
+
+    let right = 0; let wrong = 0; let lost = 0; let starts = 0;
+    for (let seed = 1; seed <= 12; seed++) {
+      car = await open({ drop: 0.02, seed });
+      try { n = await readAll(car); starts++; right += n.right; wrong += n.wrong; lost += n.lost || 0; } catch (e) { /* zählt als kein Start */ }
+    }
+    check(`Störungen auf dem Bus: nie falsche Daten (${right} richtig, ${lost} nicht lesbar, ${starts} von 12 Verbindungen)`, wrong === 0 && starts >= 11, wrong + ' falsch');
+    check('Störungen auf dem Bus: fast alles lesbar', right / (right + lost) > 0.9, `${right} von ${right + lost}`);
+
+    car = await open({ latency: 70 });
+    eq('Bluetooth zu langsam', await message(car.bus.start()), 'Der Verbindungsaufbau hat zu lange gedauert.');
+    car = await open({ ignition: false });
+    eq('Zündung aus', await message(car.bus.start()), 'Keine Verbindung zum Datenbus. Ist die Zündung an und sitzt der Adapter fest?');
+    car = await open({ vw: false });
+    eq('Kein VW', await message(car.bus.start()), 'Kein Steuergerät antwortet über das VW-Protokoll. Ist die Zündung an?');
+
+    car = await open();
+    await car.bus.start();
+    const pulled = car.bus.readModule({ number: 1, address: 1 });
+    setTimeout(() => car.sim.unplug(), 0);
+    eq('Adapter abgezogen', await message(pulled), 'Verbindung zum Adapter getrennt.');
+
+    const steps = [];
+    car = await open();
+    await car.elm.connectObd((t) => steps.push(t));
+    eq('Standard-OBD2 über die K-Leitung', [car.elm.protocol, await car.elm.dtcs(3), await car.elm.dtcs(7)], ['4', ['P0299'], ['P0401']]);
+    eq('Fahrgestellnummer über die K-Leitung', await car.elm.vin(), 'WVWZZZ1KDEMO00001');
+    check('Istwerte über die K-Leitung', (await car.elm.supportedPids()).has(0x0c) && (await car.elm.value(OBD.PIDS[0])) > 700);
+    car = await open({ kline: 'none' });
+    check('Standard-OBD2 ohne Antwort', /^Das Auto antwortet nicht über Standard-OBD2/.test(await message(car.elm.connectObd())));
+
+    for (const p of [[0x14, 0xff, 0x00], [0x2e, 0x01], [0x3b, 0x9a], [0x27, 0x03], [0x31, 0xb8], [0x10, 0x85], [0x18, 0x02, 0x00, 0x00]]) {
+      if (VW.isRead(p)) check('Schreibschutz', false, p.join(' '));
+    }
+    check('Schreibschutz', !VW.isRead([0x14, 0xff, 0x00]));
+    eq('Code des Motors', VWDATA.describe(1, 0x0299).code, 'P0299');
+    eq('Code des Airbags', VWDATA.describe(0x15, 588).code, '00588');
+    eq('Fehler sporadisch und vorhanden', [VWDATA.faultType(0x24).sporadic, VWDATA.faultType(0x64).sporadic], [true, false]);
+  } catch (e) {
+    check('Testlauf', false, e.stack || e);
+  }
+  lines.push('', failed ? `${failed} FEHLGESCHLAGEN` : 'Alle Tests bestanden');
+  show();
+})();
+</script>
+</html>

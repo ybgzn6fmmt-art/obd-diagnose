@@ -2,15 +2,20 @@
   'use strict';
   const { Elm, DemoTransport, connectBle, errorText, PIDS } = window.OBD;
   const $ = (id) => document.getElementById(id);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const STORE = 'obd-istwerte';
+  const STORE_MODE = 'obd-fahrzeug';
+  const VIEWS = ['start', 'codes', 'live', 'car', 'modules', 'blocks', 'adapter'];
+  const ENGINE = 0x01;
+  const GEARBOX = 0x02;
+  const AIRBAG = 0x15;
 
   let elm = null;
+  let connecting = null; // Adapter, mit dem gerade erst das Auto gesucht wird
+  let aborted = false; // Suche vom Nutzer abgebrochen
+  let logSource = null; // bleibt nach dem Trennen erhalten, damit das Protokoll kopierbar ist
   let demo = false;
-  let view = 'start';
-  let available = [];
-  let chosen = new Set();
-  let history = {};
-  let pollRun = 0;
+  let mode = 'vw';
 
   function el(tag, text, cls) {
     const e = document.createElement(tag);
@@ -19,9 +24,14 @@
     return e;
   }
 
+  const row = (name, value) => { const d = el('div'); d.append(el('dt', name), el('dd', value)); return d; };
+  const remember = (key, value) => { try { localStorage.setItem(key, value); } catch (e) { /* nur nicht gemerkt */ } };
+  const recall = (key) => { try { return localStorage.getItem(key); } catch (e) { return null; } };
+
   function showError(message) {
     $('error').textContent = message || '';
     $('error').hidden = !message;
+    $('faillog').hidden = true;
   }
 
   async function showHelp() {
@@ -32,17 +42,44 @@
   }
 
   function show(name) {
-    view = name;
-    for (const v of ['start', 'codes', 'live', 'car']) $('view-' + v).hidden = v !== name;
+    for (const v of VIEWS) $('view-' + v).hidden = v !== name;
     $('tabs').hidden = $('disconnect').hidden = name === 'start';
     for (const b of $('tabs').children) {
+      b.hidden = b.dataset.mode !== mode;
       if (b.dataset.view === name) b.setAttribute('aria-current', 'page');
       else b.removeAttribute('aria-current');
     }
     window.scrollTo(0, 0);
     pollRun++;
+    blockRun++;
+    if (name === 'start') $('last-report').hidden = !results.length;
     if (name === 'live') poll(pollRun);
     if (name === 'car') loadCar();
+    if (name === 'blocks') startBlocks();
+    if (name === 'adapter') loadAdapter();
+  }
+
+  // ---------- Kopieren ----------
+
+  async function copyText(text, button) {
+    try {
+      await navigator.clipboard.writeText(text);
+      const label = button.dataset.label || (button.dataset.label = button.textContent);
+      button.textContent = 'Kopiert';
+      clearTimeout(button.timer);
+      button.timer = setTimeout(() => { button.textContent = label; }, 2000);
+    } catch (e) {
+      $('copytext').value = text;
+      $('copybox').showModal();
+      $('copytext').focus();
+      $('copytext').setSelectionRange(0, text.length);
+    }
+  }
+
+  function logText() {
+    let text = '';
+    try { text = logSource ? logSource.logText() : ''; } catch (e) { text = errorText(e); }
+    return `OBD Diagnose, Version 3${demo ? ', Demo mit erfundenen Werten' : ''}\n${text || 'Noch nichts aufgezeichnet.'}`;
   }
 
   // ---------- Verbinden ----------
@@ -50,7 +87,8 @@
   async function connect(getTransport, isDemo) {
     showError('');
     $('help').hidden = true;
-    $('connect').disabled = $('demo').disabled = true;
+    $('connect').disabled = $('demo').disabled = $('mode').disabled = true;
+    const setState = (text) => { $('state').textContent = text; };
     let current = null;
     // Öffnet der Browser die Liste gar nicht, käme sonst nie eine Rückmeldung.
     const helpTimer = isDemo ? 0 : setTimeout(showHelp, 8000);
@@ -59,40 +97,125 @@
       clearTimeout(helpTimer);
       $('help').hidden = true;
       current = new Elm(transport);
-      $('state').textContent = 'Auto wird gesucht …';
-      await current.init();
-      const supported = await current.supportedPids();
-      available = PIDS.filter((p) => supported.has(p.pid));
-      loadChoice();
-      history = {};
+      connecting = logSource = current;
+      aborted = false;
       demo = isDemo;
+      $('disconnect').textContent = 'Abbrechen';
+      $('disconnect').hidden = false;
+      setState('Adapter wird vorbereitet …');
+      await current.reset();
+      setState('Auto wird gesucht …');
+      let newBus = null;
+      if (mode === 'vw') {
+        newBus = new window.VW.VwBus(current);
+        await newBus.start();
+      } else {
+        await current.connectObd(setState);
+        const supported = await current.supportedPids();
+        available = PIDS.filter((p) => supported.has(p.pid));
+      }
+      if (current.closed) throw new Error('Verbindung zum Adapter getrennt.');
+      connecting = null;
       elm = current;
-      elm.onclose = (reason) => {
-        elm = null;
-        $('state').textContent = 'Nicht verbunden';
-        if ($('ask').open) $('ask').close();
-        show('start');
-        showError(reason);
-      };
-      if (elm.closed) throw new Error('Verbindung zum Adapter getrennt.');
-      $('state').textContent = demo ? 'Demo mit erfundenen Werten' : 'Verbunden';
-      buildPicker();
-      buildTiles();
-      show('codes');
-      readCodes();
+      elm.onclose = lostConnection;
+      setState(demo ? 'Demo mit erfundenen Werten' : 'Verbunden');
+      if (mode === 'vw') {
+        bus = newBus;
+        chain = Promise.resolve();
+        resetModules();
+        show('modules');
+      } else {
+        loadChoice();
+        history = {};
+        buildPicker();
+        buildTiles();
+        show('codes');
+        readCodes();
+      }
     } catch (e) {
-      elm = null;
+      const cancelled = current && aborted;
+      connecting = elm = bus = null;
       if (current) current.close();
-      $('state').textContent = 'Nicht verbunden';
-      showError(errorText(e));
+      setState('Nicht verbunden');
+      showError(cancelled ? '' : errorText(e));
+      if (current && !cancelled) {
+        $('faillog').hidden = false;
+        $('other-mode').hidden = mode !== 'vw';
+      }
       if (e && e.noDevice) showHelp();
     } finally {
       clearTimeout(helpTimer);
-      $('connect').disabled = $('demo').disabled = false;
+      $('disconnect').textContent = 'Trennen';
+      $('disconnect').hidden = !elm;
+      $('connect').disabled = !navigator.bluetooth;
+      $('demo').disabled = $('mode').disabled = false;
     }
   }
 
-  // ---------- Fehlercodes ----------
+  function lostConnection(reason) {
+    elm = null;
+    bus = null;
+    scan = null;
+    scanUi(false);
+    $('state').textContent = 'Nicht verbunden';
+    for (const d of document.querySelectorAll('dialog[open]')) d.close();
+    show('start');
+    showError(reason);
+    $('faillog').hidden = false;
+    $('other-mode').hidden = true;
+  }
+
+  function disconnect() {
+    const car = connecting || elm;
+    if (!car) return;
+    aborted = !!connecting;
+    connecting = null;
+    car.close();
+    showError('');
+  }
+
+  // ---------- Kacheln mit Verlauf ----------
+
+  function makeTile(name, unit) {
+    const tile = el('div', null, 'tile');
+    const num = el('div', null, 'num');
+    num.append(el('span', '–'), ' ', el('small', unit));
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 59 30');
+    svg.setAttribute('preserveAspectRatio', 'none');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.append(document.createElementNS('http://www.w3.org/2000/svg', 'polyline'));
+    tile.append(el('div', name, 'name'), num, svg, el('div', '', 'range'));
+    return tile;
+  }
+
+  // Minimum und Maximum werden als fertiger Text gemerkt, so passen die Nachkommastellen immer.
+  function addPoint(h, v, text) {
+    if (!h.points) Object.assign(h, { points: [], min: v, max: v, minText: text, maxText: text });
+    h.last = text;
+    if (v < h.min) { h.min = v; h.minText = text; }
+    if (v > h.max) { h.max = v; h.maxText = text; }
+    h.points.push(v);
+    if (h.points.length > 60) h.points.shift();
+  }
+
+  function drawTile(tile, h, text, step) {
+    tile.querySelector('.num span').textContent = text;
+    if (!h || !h.points) return;
+    const lo = Math.min(...h.points);
+    // Mindestspanne, damit Messrauschen nicht wie ein großer Ausschlag aussieht
+    const span = Math.max(Math.max(...h.points) - lo, Math.abs(lo) * 0.05, step);
+    tile.querySelector('polyline').setAttribute('points',
+      h.points.map((x, i) => `${i + 60 - h.points.length},${(28 - ((x - lo) / span) * 26).toFixed(1)}`).join(' '));
+    tile.querySelector('.range').textContent = `min ${h.minText}  max ${h.maxText}`;
+  }
+
+  // ---------- Standard-OBD2: Fehlercodes ----------
+
+  let available = [];
+  let chosen = new Set();
+  let history = {};
+  let pollRun = 0;
 
   function codeList(title, codes, cls, emptyText) {
     const box = document.createDocumentFragment();
@@ -129,7 +252,7 @@
       out.append(el('p', 'Ausgelesen werden die genormten, abgasrelevanten Fehler. ABS, Airbag und Komfortsysteme gehören nicht dazu.', 'hint'));
       $('clear').hidden = !((stored && stored.length) || (pending && pending.length));
     } catch (e) {
-      out.replaceChildren(el('p', e.message, 'note bad'));
+      out.replaceChildren(el('p', errorText(e), 'note bad'));
     } finally {
       $('reload').disabled = false;
     }
@@ -149,17 +272,17 @@
       const ok = await car.clearDtcs();
       await readCodes(ok ? 'Das Auto hat das Löschen bestätigt.' : 'Das Auto hat das Löschen nicht bestätigt.');
     } catch (e) {
-      $('codes').prepend(el('p', e.message, 'note bad'));
+      $('codes').prepend(el('p', errorText(e), 'note bad'));
     } finally {
       $('clear').disabled = false;
     }
   }
 
-  // ---------- Istwerte ----------
+  // ---------- Standard-OBD2: Istwerte ----------
 
   function loadChoice() {
     let saved = null;
-    try { saved = JSON.parse(localStorage.getItem(STORE)); } catch (e) { /* Standardauswahl */ }
+    try { saved = JSON.parse(recall(STORE)); } catch (e) { /* Standardauswahl */ }
     chosen = new Set(Array.isArray(saved) ? saved : PIDS.filter((p) => p.std).map((p) => p.pid));
   }
 
@@ -171,7 +294,7 @@
       box.checked = chosen.has(p.pid);
       box.onchange = () => {
         if (box.checked) chosen.add(p.pid); else chosen.delete(p.pid);
-        try { localStorage.setItem(STORE, JSON.stringify([...chosen])); } catch (e) { /* nur nicht gemerkt */ }
+        remember(STORE, JSON.stringify([...chosen]));
         buildTiles();
       };
       label.append(box, el('span', p.name));
@@ -184,70 +307,45 @@
   function buildTiles() {
     const list = available.filter((p) => chosen.has(p.pid));
     $('tiles').replaceChildren(...list.map((p) => {
-      const tile = el('div', null, 'tile');
+      const tile = makeTile(p.name, p.unit);
       tile.id = 'pid-' + p.pid;
-      const num = el('div', null, 'num');
-      num.append(el('span', '–'), ' ', el('small', p.unit));
-      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-      svg.setAttribute('viewBox', '0 0 59 30');
-      svg.setAttribute('preserveAspectRatio', 'none');
-      svg.setAttribute('aria-hidden', 'true');
-      svg.append(document.createElementNS('http://www.w3.org/2000/svg', 'polyline'));
-      tile.append(el('div', p.name, 'name'), num, svg, el('div', '', 'range'));
       return tile;
     }));
     if (!list.length) $('tiles').append(el('p', 'Tippe auf Auswählen und wähle mindestens einen Wert.'));
     for (const p of list) if (history[p.pid]) draw(p, history[p.pid].last);
   }
 
-  function record(p, v) {
-    const h = history[p.pid] || (history[p.pid] = { points: [], min: v, max: v });
-    h.last = v;
-    h.min = Math.min(h.min, v);
-    h.max = Math.max(h.max, v);
-    h.points.push(v);
-    if (h.points.length > 60) h.points.shift();
-  }
-
-  function draw(p, v) {
+  function draw(p, text) {
     const tile = $('pid-' + p.pid);
-    if (!tile) return;
-    tile.querySelector('.num span').textContent = v == null ? '–' : format(p, v);
-    const h = history[p.pid];
-    if (!h) return;
-    const lo = Math.min(...h.points);
-    // Mindestspanne, damit Messrauschen nicht wie ein großer Ausschlag aussieht
-    const span = Math.max(Math.max(...h.points) - lo, Math.abs(lo) * 0.05, 10 ** -p.digits);
-    tile.querySelector('polyline').setAttribute('points',
-      h.points.map((x, i) => `${i + 60 - h.points.length},${(28 - ((x - lo) / span) * 26).toFixed(1)}`).join(' '));
-    tile.querySelector('.range').textContent = `min ${format(p, h.min)}  max ${format(p, h.max)}`;
+    if (tile) drawTile(tile, history[p.pid], text, 10 ** -p.digits);
   }
 
   async function poll(run) {
     while (run === pollRun && elm) {
       const list = available.filter((p) => chosen.has(p.pid));
-      if (!list.length || document.hidden) { await new Promise((r) => setTimeout(r, 300)); continue; }
+      if (!list.length || document.hidden) { await sleep(300); continue; }
       for (const p of list) {
         if (run !== pollRun || !elm) return;
         if (!chosen.has(p.pid)) continue;
         try {
           const v = await elm.value(p);
-          if (v != null) record(p, v);
-          draw(p, v);
+          if (v != null) addPoint(history[p.pid] || (history[p.pid] = {}), v, format(p, v));
+          draw(p, v == null ? '–' : format(p, v));
         } catch (e) {
-          draw(p, null); // einzelner Lesefehler, Verbindungsabbruch läuft über onclose
-          await new Promise((r) => setTimeout(r, 200));
+          draw(p, '–'); // einzelner Lesefehler, Verbindungsabbruch läuft über onclose
+          await sleep(200);
         }
       }
     }
   }
 
-  // ---------- Fahrzeug ----------
+  // ---------- Standard-OBD2: Fahrzeug ----------
+
+  const volts = (v) => (v == null ? 'Nicht verfügbar' : v.toLocaleString('de-DE') + ' V');
 
   async function loadCar() {
     const car = elm;
     const box = $('car');
-    const row = (name, value) => { const d = el('div'); d.append(el('dt', name), el('dd', value)); return d; };
     box.replaceChildren(row('Status', 'Wird gelesen …'));
     try {
       const vin = await car.vin();
@@ -258,29 +356,354 @@
       };
       box.replaceChildren(
         row('Fahrgestellnummer', vin || 'Vom Auto nicht geliefert'),
-        row('Spannung am Adapter', volt == null ? 'Nicht verfügbar' : volt.toLocaleString('de-DE') + ' V'),
+        row('Spannung am Adapter', volts(volt)),
         row('Protokoll', names[car.protocol] || 'Unbekannt'),
         row('Verfügbare Istwerte in dieser App', String(available.length)),
       );
     } catch (e) {
-      box.replaceChildren(row('Fehler', e.message));
+      box.replaceChildren(row('Fehler', errorText(e)));
+    }
+  }
+
+  // ---------- VW: immer nur ein Vorgang am Bus ----------
+
+  // Zwischen zwei Nachrichten an ein Steuergerät darf nichts anderes gesendet werden.
+  // Auslesen, Messwerte und Spannungsabfrage laufen deshalb streng nacheinander.
+  let bus = null;
+  let chain = Promise.resolve();
+
+  function exclusive(fn) {
+    const result = chain.then(fn);
+    chain = result.catch(() => {});
+    return result;
+  }
+
+  let moduleList = null;
+
+  async function getModules(current, onStep, stopped) {
+    if (!moduleList) {
+      const found = await current.modules(onStep, stopped);
+      if (current !== bus || !found) return [];
+      moduleList = found;
+    }
+    return moduleList;
+  }
+
+  // Ohne Verzeichnis des Gateways ist oft nur die Busadresse bekannt, nicht die übliche Nummer.
+  const hex2 = (n) => n.toString(16).toUpperCase().padStart(2, '0');
+  const moduleName = (m) => (m.number == null ? `Steuergerät mit Busadresse ${hex2(m.address)}` : window.VWDATA.moduleName(m.number));
+  const address = (m) => (m.number == null ? '' : `Adresse ${hex2(m.number)}`);
+  const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+  // ---------- VW: Steuergeräte ----------
+
+  let scan = null; // läuft gerade: { stop }
+  let results = []; // { module, res }, bleibt nach dem Trennen für den Bericht erhalten
+  let scanInfo = null;
+
+  function resetModules() {
+    moduleList = null;
+    results = [];
+    scanInfo = null;
+    selection = { module: null, block: 1 };
+    blockHistory = [];
+    $('modules').replaceChildren();
+    $('scan').textContent = 'Alle auslesen';
+    $('scan-intro').hidden = false;
+    $('scan-summary').hidden = $('copy-report').hidden = $('no-gearbox').hidden = true;
+  }
+
+  function scanUi(running) {
+    $('scan').hidden = running;
+    $('scan-progress').hidden = !running;
+    $('scan-stop').disabled = false;
+    $('scan-bar').removeAttribute('value');
+  }
+
+  async function runScan() {
+    const current = bus;
+    if (!current || scan) return;
+    const job = { stop: false };
+    scan = job;
+    const step = (text) => { if (scan === job && !job.stop) $('scan-step').textContent = text; };
+    results = [];
+    scanInfo = { date: new Date(), demo, total: 0, stopped: false };
+    $('modules').replaceChildren();
+    $('scan-intro').hidden = $('scan-summary').hidden = $('copy-report').hidden = $('no-gearbox').hidden = true;
+    scanUi(true);
+    step('Steuergeräte werden gesucht …');
+    let failure = null;
+    try {
+      await exclusive(async () => {
+        const list = await getModules(current, step, () => job.stop || scan !== job);
+        scanInfo.total = list.length;
+        for (let i = 0; i < list.length && !job.stop && scan === job; i++) {
+          step(`${moduleName(list[i])} wird gelesen, ${i + 1} von ${list.length}`);
+          $('scan-bar').value = i / list.length;
+          let res;
+          try {
+            res = await current.readModule(list[i]);
+          } catch (e) {
+            res = { part: '', component: '', codes: null, error: errorText(e) };
+          }
+          if (scan !== job) return; // Verbindung weg: der letzte Versuch zählt nicht als Ergebnis
+          results.push({ module: list[i], res });
+          $('modules').append(moduleCard(list[i], res));
+        }
+      });
+    } catch (e) {
+      failure = errorText(e);
+    }
+    if (scan !== job) return;
+    scan = null;
+    scanInfo.stopped = job.stop && (!scanInfo.total || results.length < scanInfo.total);
+    scanUi(false);
+    $('scan').textContent = 'Neu auslesen';
+    if (failure) {
+      moduleList = null;
+      $('modules').replaceChildren(el('p', failure, 'note bad'));
+      return;
+    }
+    const rank = ({ res }) => (res.codes && res.codes.length ? 0 : res.codes ? 2 : 1);
+    results = results.map((r, i) => [r, i]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map(([r]) => r);
+    $('modules').replaceChildren(...results.map(({ module, res }) => moduleCard(module, res)));
+    $('scan-summary').textContent = summary();
+    $('scan-summary').hidden = false;
+    $('copy-report').hidden = !results.length;
+    $('no-gearbox').hidden = scanInfo.stopped || !results.length || results.some(({ module }) => module.number === GEARBOX);
+  }
+
+  function summary() {
+    const read = results.filter(({ res }) => res.codes);
+    const faulty = read.filter(({ res }) => res.codes.length);
+    const total = faulty.reduce((n, { res }) => n + res.codes.length, 0);
+    const lost = results.length - read.length;
+    const parts = [];
+    if (scanInfo.stopped && !scanInfo.total) parts.push('Suche abgebrochen.');
+    else if (scanInfo.stopped) parts.push(`Abgebrochen nach ${results.length} von ${scanInfo.total} Steuergeräten.`);
+    if (!results.length && !scanInfo.stopped) parts.push('Es hat kein Steuergerät geantwortet. Ist die Zündung an?');
+    if (total) parts.push(`${count(total, 'Fehler', 'Fehler')} in ${count(faulty.length, 'Steuergerät', 'Steuergeräten')}.`);
+    else if (read.length) parts.push(read.length === 1 ? 'Keine Fehler im gelesenen Steuergerät.' : `Keine Fehler in den ${read.length} gelesenen Steuergeräten.`);
+    if (lost) parts.push(`${count(lost, 'Steuergerät war', 'Steuergeräte waren')} nicht lesbar, dort können trotzdem Fehler gespeichert sein.`);
+    return parts.join(' ');
+  }
+
+  const NO_TEXT = 'Keine Beschreibung in der App. Suche nach dem Code zusammen mit VW.';
+  const reason = (res) => res.error || 'Das Steuergerät hat nicht geantwortet.';
+  const partLine = (m, res) => [address(m), res.part, res.component].map((x) => String(x || '').trim()).filter(Boolean).join(', ');
+
+  function fault(m, c) {
+    const d = window.VWDATA.describe(m.number, c.code);
+    const type = window.VWDATA.faultType(c.status);
+    return { code: d.code, text: d.text || NO_TEXT, type: type.text, state: type.sporadic ? 'sporadisch' : 'momentan vorhanden', sporadic: type.sporadic };
+  }
+
+  function moduleCard(m, res) {
+    const card = el('article', null, 'module');
+    const head = el('div', null, 'head');
+    const faults = res.codes || [];
+    const status = !res.codes ? el('span', 'Nicht lesbar', 'warn')
+      : faults.length ? el('span', count(faults.length, 'Fehler', 'Fehler'), 'bad') : el('span', 'Keine Fehler', 'soft');
+    head.append(el('h3', moduleName(m)), status);
+    card.append(head, el('p', partLine(m, res), 'soft'));
+    if (!res.codes) card.append(el('p', reason(res)));
+    if (faults.length) {
+      const ul = el('ul');
+      for (const c of faults) {
+        const f = fault(m, c);
+        const li = el('li');
+        const body = el('div');
+        const line = el('p', null, 'soft');
+        if (f.type) line.append(f.type + ', ');
+        line.append(el('span', f.state, f.sporadic ? '' : 'bad'));
+        body.append(el('p', f.text), line);
+        li.append(el('b', f.code), body);
+        ul.append(li);
+      }
+      card.append(ul);
+      if (m.number === AIRBAG) card.append(el('p', 'Arbeiten am Airbag gehören in eine Fachwerkstatt.', 'warn'));
+    }
+    return card;
+  }
+
+  function report() {
+    const lines = ['OBD Diagnose: Fehlerbericht', scanInfo.date.toLocaleString('de-DE')];
+    if (scanInfo.demo) lines.push('DEMO, alle Werte sind erfunden');
+    lines.push(summary(), '');
+    for (const { module, res } of results) {
+      lines.push(moduleName(module), '  ' + partLine(module, res));
+      if (!res.codes) lines.push('  Nicht lesbar: ' + reason(res));
+      else if (!res.codes.length) lines.push('  Keine Fehler');
+      else {
+        for (const c of res.codes) {
+          const f = fault(module, c);
+          lines.push(`  ${f.code}: ${f.text}`, `    ${f.type ? f.type + ', ' : ''}${f.state}`);
+        }
+      }
+      lines.push('');
+    }
+    return lines.join('\n').trim() + '\n';
+  }
+
+  // ---------- VW: Messwerte ----------
+
+  let selection = { module: null, block: 1 };
+  let blockHistory = [];
+  let blockRun = 0;
+
+  function blockNote(text, bad) {
+    $('block-note').textContent = text || '';
+    $('block-note').hidden = !text;
+    $('block-note').classList.toggle('bad', !!bad);
+    if (!bad) $('block-retry').hidden = true;
+  }
+
+  function resetBlockTiles() {
+    blockHistory = [];
+    $('block-tiles').replaceChildren(...[1, 2, 3, 4].map((n) => makeTile('Feld ' + n, '')));
+  }
+
+  function showSelection() {
+    const engine = !!selection.module && selection.module.number === ENGINE;
+    const known = window.VWDATA.engineBlocks.some((b) => b.block === selection.block);
+    $('block-number').value = selection.block;
+    $('block-prev').disabled = selection.block <= 1;
+    $('block-next').disabled = selection.block >= 255;
+    $('block-quick-row').hidden = !engine;
+    $('block-quick').value = known ? String(selection.block) : '';
+  }
+
+  // Jede Änderung startet das Lesen neu. Der alte Durchlauf endet nach seiner laufenden Abfrage.
+  function select(change) {
+    selection = { ...selection, ...change };
+    selection.block = Math.min(255, Math.max(1, Math.round(selection.block) || 1));
+    showSelection();
+    startBlocks();
+  }
+
+  function buildModuleSelect(list) {
+    const box = $('block-module');
+    box.replaceChildren(...list.map((m, i) => {
+      const o = el('option', moduleName(m));
+      o.value = String(i);
+      return o;
+    }));
+    box.disabled = !list.length;
+    if (!selection.module && list.length) {
+      const module = list.find((m) => m.number === ENGINE) || list[0];
+      const first = window.VWDATA.engineBlocks[0];
+      selection = { module, block: module.number === ENGINE && first ? first.block : 1 };
+    }
+    box.value = String(list.indexOf(selection.module));
+    showSelection();
+  }
+
+  async function startBlocks() {
+    const run = ++blockRun;
+    const current = bus;
+    if (!current) return;
+    const active = () => run === blockRun && current === bus;
+    resetBlockTiles();
+    if (moduleList) buildModuleSelect(moduleList);
+    blockNote(scan ? 'Die Steuergeräte werden gerade ausgelesen. Die Messwerte starten danach.' : 'Werte werden gelesen …');
+    try {
+      await exclusive(async () => {
+        if (!active()) return;
+        blockNote('Werte werden gelesen …');
+        if (!moduleList) {
+          await getModules(current, (text) => { if (active()) blockNote(text); });
+          if (!active()) return;
+          buildModuleSelect(moduleList || []);
+          if (!selection.module) throw new Error('Es hat kein Steuergerät geantwortet. Ist die Zündung an?');
+          blockNote('Werte werden gelesen …');
+        }
+        try {
+          await readBlocks(current, active);
+        } finally {
+          try { await current.release(); } catch (e) { /* Verbindung ist schon weg */ }
+        }
+      });
+    } catch (e) {
+      if (!active()) return;
+      blockNote(errorText(e), true);
+      $('block-retry').hidden = false;
+    }
+  }
+
+  async function readBlocks(current, active) {
+    const { module, block } = selection;
+    let failed = 0;
+    while (active()) {
+      if (document.hidden) {
+        try { await current.release(); } catch (e) { /* öffnet sich beim nächsten Lesen neu */ }
+        while (document.hidden && active()) await sleep(300);
+        continue;
+      }
+      let fields;
+      try {
+        fields = await current.readBlock(module, block);
+        failed = 0;
+      } catch (e) {
+        // Lief der Block schon, war es vielleicht nur eine verlorene Nachricht.
+        if (!blockHistory.length || ++failed > 2) throw e;
+        await sleep(300);
+        continue;
+      }
+      if (!active()) return;
+      blockNote(fields.length ? '' : 'Dieser Block enthält keine Werte.');
+      drawBlock(fields);
+      await sleep(10);
+    }
+  }
+
+  function drawBlock(fields) {
+    const box = $('block-tiles');
+    while (box.children.length > Math.max(fields.length, 1)) box.lastChild.remove();
+    fields.forEach((f, i) => {
+      const v = window.VWDATA.blockValue(f.id, f.a, f.b);
+      const tile = box.children[i] || box.appendChild(makeTile('Feld ' + (i + 1), ''));
+      const h = blockHistory[i] || (blockHistory[i] = {});
+      const numeric = typeof v.number === 'number' && Number.isFinite(v.number);
+      const text = String(v.text);
+      if (numeric) addPoint(h, v.number, text);
+      tile.classList.toggle('text', !numeric);
+      tile.classList.toggle('long', text.length > 7);
+      tile.querySelector('small').textContent = v.unit || '';
+      drawTile(tile, numeric ? h : null, text, 10 ** -(text.split(',')[1] || '').length);
+    });
+  }
+
+  // ---------- VW: Adapter ----------
+
+  async function loadAdapter() {
+    const car = elm;
+    const box = $('adapter');
+    const fill = (volt) => box.replaceChildren(
+      row('Spannung am Adapter', volt),
+      row('Verbindung', 'VW-Protokoll TP 2.0 über CAN'),
+      row('Gefundene Steuergeräte', moduleList ? String(moduleList.length) : 'Noch nicht gesucht'),
+    );
+    fill(scan ? 'Wird nach dem Auslesen gemessen' : 'Wird gemessen …');
+    try {
+      const volt = await exclusive(() => (car === elm && !$('view-adapter').hidden ? car.voltage() : null));
+      if (car === elm) fill(volts(volt));
+    } catch (e) {
+      if (car === elm) fill(errorText(e));
     }
   }
 
   // ---------- Bedienung ----------
 
+  for (const radio of $('mode').querySelectorAll('input')) {
+    if (recall(STORE_MODE) === radio.value) radio.checked = true;
+    if (radio.checked) mode = radio.value;
+    radio.onchange = () => { mode = radio.value; remember(STORE_MODE, mode); };
+  }
   $('nobt').hidden = !!navigator.bluetooth;
   $('connect').disabled = !navigator.bluetooth;
-  $('connect').onclick = () => connect(() => connectBle((t) => { $('state').textContent = t; }), false)
-    .finally(() => { $('connect').disabled = !navigator.bluetooth; });
-  $('demo').onclick = () => connect(async () => new DemoTransport(), true)
-    .finally(() => { $('connect').disabled = !navigator.bluetooth; });
-  $('disconnect').onclick = () => {
-    const car = elm;
-    if (!car) return;
-    car.close();
-    showError('');
-  };
+  $('connect').onclick = () => connect(() => connectBle((t) => { $('state').textContent = t; }), false);
+  $('demo').onclick = () => connect(async () => (mode === 'vw' ? new window.GolfSim() : new DemoTransport()), true);
+  $('disconnect').onclick = disconnect;
   $('reload').onclick = () => readCodes();
   $('clear').onclick = () => $('ask').showModal();
   $('ask-yes').onclick = clearCodes;
@@ -290,4 +713,28 @@
     $('choose').textContent = $('picker').hidden ? 'Auswählen' : 'Fertig';
   };
   for (const b of $('tabs').children) b.onclick = () => show(b.dataset.view);
+
+  $('scan').onclick = runScan;
+  $('scan-stop').onclick = () => {
+    if (!scan) return;
+    $('scan-step').textContent = 'Wird nach dieser Abfrage beendet …';
+    $('scan-stop').disabled = true;
+    scan.stop = true;
+  };
+  $('copy-report').onclick = (e) => copyText(report(), e.currentTarget);
+  $('last-report').onclick = (e) => copyText(report(), e.currentTarget);
+  for (const b of document.querySelectorAll('.copy-log')) b.onclick = () => copyText(logText(), b);
+  $('copyclose').onclick = () => $('copybox').close();
+
+  $('block-quick').append(...[{ block: '', title: 'Eigene Blocknummer' }, ...window.VWDATA.engineBlocks].map((b) => {
+    const o = el('option', b.block ? `${b.block}: ${b.title}` : b.title);
+    o.value = String(b.block);
+    return o;
+  }));
+  $('block-quick').onchange = (e) => { if (e.target.value) select({ block: Number(e.target.value) }); };
+  $('block-module').onchange = (e) => select({ module: moduleList[Number(e.target.value)], block: 1 });
+  $('block-number').onchange = (e) => select({ block: Number(e.target.value) });
+  $('block-prev').onclick = () => select({ block: selection.block - 1 });
+  $('block-next').onclick = () => select({ block: selection.block + 1 });
+  $('block-retry').onclick = () => startBlocks();
 })();

@@ -144,6 +144,8 @@
       this.queue = Promise.resolve();
       this.closed = false;
       this.onclose = null;
+      this.log = [];
+      this.started = Date.now();
       transport.ondata = (text) => this._receive(text);
       transport.onclose = () => this._closed('Verbindung zum Adapter getrennt.');
     }
@@ -169,14 +171,22 @@
       this.transport.close();
     }
 
+    _note(line) {
+      this.log.push(`${((Date.now() - this.started) / 1000).toFixed(2)} ${line}`);
+      if (this.log.length > 6000) this.log.splice(0, 1000);
+    }
+
+    logText() { return this.log.join('\n'); }
+
     // Immer nur ein Befehl gleichzeitig, sonst bricht der ELM327 den vorigen ab.
     send(cmd, timeout = 6000) {
       const run = async () => {
         if (this.closed) throw new Error('Keine Verbindung zum Adapter.');
         this.buffer = '';
+        this._note('> ' + cmd);
         let timer;
         try {
-          return await new Promise((resolve, reject) => {
+          const reply = await new Promise((resolve, reject) => {
             this.pending = { resolve, reject };
             timer = setTimeout(() => {
               reject(new Error('Der Adapter antwortet nicht.'));
@@ -185,6 +195,11 @@
             }, timeout);
             Promise.resolve(this.transport.write(cmd + '\r')).catch(reject);
           });
+          this._note('< ' + reply.replace(/[\r\n]+/g, ' | ').replace(/\0/g, '').trim());
+          return reply;
+        } catch (e) {
+          this._note('! ' + errorText(e));
+          throw e;
         } finally {
           clearTimeout(timer);
           this.pending = null;
@@ -202,18 +217,38 @@
       return parseMessages(raw, this.protocol);
     }
 
-    async init() {
+    async reset() {
       await this.send('ATZ', 8000);
-      for (const cmd of ['ATE0', 'ATL0', 'ATS0', 'ATH1', 'ATSP0']) await this.send(cmd);
-      const raw = await this.send('0100', 30000); // sucht das passende Protokoll
-      const error = findError(raw);
-      if (error) throw new Error(error);
-      if (/NO DATA/i.test(raw)) throw new Error('Das Auto antwortet nicht. Ist die Zündung an?');
-      const dpn = (await this.send('ATDPN')).toUpperCase().replace(/[^0-9A-F]/g, '');
-      this.protocol = dpn.slice(-1) || '6';
-      if (!parseMessages(raw, this.protocol).some((m) => m.data[0] === 0x41)) {
-        throw new Error('Die Antwort des Autos war nicht lesbar. Bitte erneut verbinden.');
+      for (const cmd of ['ATE0', 'ATL0', 'ATS0', 'ATH1']) await this.send(cmd);
+    }
+
+    // Viele Adapter übersehen bei der automatischen Suche die älteren Protokolle über die K-Leitung,
+    // zum Beispiel beim Golf 5 1.9 TDI mit 90 PS. Deshalb danach jedes einzeln.
+    async connectObd(onStep = () => {}) {
+      const tries = [
+        ['0', 'Protokoll wird gesucht'], ['4', 'KWP2000, langsamer Start'], ['5', 'KWP2000, schneller Start'],
+        ['3', 'ISO 9141-2'], ['6', 'CAN'],
+      ];
+      let unreadable = false;
+      for (const [number, name] of tries) {
+        onStep(`${name} …`);
+        await this.send('ATPC');
+        await this.send('ATSP' + number);
+        const raw = await this.send('0100', 60000);
+        if (findError(raw) || /NO DATA/i.test(raw)) continue;
+        const dpn = (await this.send('ATDPN')).toUpperCase().replace(/[^0-9A-F]/g, '');
+        this.protocol = number === '0' ? dpn.slice(-1) || '6' : number;
+        if (parseMessages(raw, this.protocol).some((m) => m.data[0] === 0x41)) return;
+        unreadable = true;
       }
+      throw new Error(unreadable
+        ? 'Das Auto hat geantwortet, aber die Antwort war nicht lesbar. Bitte erneut verbinden.'
+        : 'Das Auto antwortet nicht über Standard-OBD2. Ist die Zündung an? Einfache Adapter können die älteren Protokolle oft nicht.');
+    }
+
+    async init() {
+      await this.reset();
+      await this.connectObd();
     }
 
     async pid(pid) {
