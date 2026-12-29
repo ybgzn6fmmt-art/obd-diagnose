@@ -1,0 +1,419 @@
+// OBD2-Logik: Verbindung zum ELM327, Protokoll und Umrechnung. Keine Oberfläche.
+(function (root) {
+  'use strict';
+
+  const hex = (n) => n.toString(16).toUpperCase().padStart(2, '0');
+  const toBytes = (s) => (s.match(/../g) || []).map((b) => parseInt(b, 16));
+
+  // ---------- Antworten zerlegen ----------
+
+  const ERRORS = [
+    ['UNABLE TO CONNECT', 'Keine Verbindung zum Auto. Ist die Zündung an?'],
+    ['BUS INIT', 'Keine Verbindung zum Auto. Ist die Zündung an?'],
+    ['CAN ERROR', 'Fehler auf dem Datenbus. Sitzt der Adapter fest?'],
+    ['BUS ERROR', 'Fehler auf dem Datenbus. Sitzt der Adapter fest?'],
+    ['BUFFER FULL', 'Der Adapter kommt nicht hinterher. Bitte erneut versuchen.'],
+    ['LV RESET', 'Die Spannung am Adapter ist eingebrochen. Bitte neu verbinden.'],
+  ];
+
+  function findError(raw) {
+    const text = raw.toUpperCase();
+    if (/BUS INIT: ?(\.*)OK/.test(text)) return null;
+    const hit = ERRORS.find(([key]) => text.includes(key));
+    return hit ? hit[1] : null;
+  }
+
+  // Liefert je Steuergerät vollständige Nachrichten. Setzt eingeschaltete Header (ATH1) voraus.
+  // Protokoll 6/8: CAN mit 11 Bit, 7/9: CAN mit 29 Bit, 1 bis 5: ältere Protokolle.
+  function parseMessages(raw, protocol) {
+    const lines = raw.toUpperCase().split(/[\r\n]+/)
+      .map((l) => l.replace(/SEARCHING\.*|BUS INIT: ?\.*OK|[\s\0]/g, ''))
+      .filter((l) => /^[0-9A-F]{4,}$/.test(l));
+    const out = [];
+
+    if (!'6789'.includes(protocol)) {
+      for (const line of lines) {
+        const b = toBytes(line);
+        if (b.length >= 5) out.push({ ecu: hex(b[2]), data: b.slice(3, -1) });
+      }
+      return out;
+    }
+
+    const headLen = protocol === '6' || protocol === '8' ? 3 : 8;
+    const open = {};
+    for (const line of lines) {
+      const ecu = line.slice(0, headLen);
+      const b = toBytes(line.slice(headLen));
+      if (!b.length) continue;
+      const type = b[0] >> 4;
+      if (type === 0) {
+        const len = b[0] & 15;
+        if (len && b.length > len) out.push({ ecu, data: b.slice(1, 1 + len) });
+      } else if (type === 1) {
+        open[ecu] = { len: ((b[0] & 15) << 8) | b[1], data: b.slice(2), next: 1 };
+      } else if (type === 2 && open[ecu]) {
+        const m = open[ecu];
+        if ((b[0] & 15) !== m.next) { delete open[ecu]; continue; }
+        m.next = (m.next + 1) & 15;
+        m.data.push(...b.slice(1));
+        if (m.data.length >= m.len) {
+          out.push({ ecu, data: m.data.slice(0, m.len) });
+          delete open[ecu];
+        }
+      }
+    }
+    return out;
+  }
+
+  function decodeDtc(a, b) {
+    return 'PCBU'[a >> 6] + ((a >> 4) & 3) + (a & 15).toString(16).toUpperCase() + hex(b);
+  }
+
+  function parseDtcs(messages, mode, protocol) {
+    const answers = messages.filter((m) => m.data[0] === mode + 0x40);
+    if (!answers.length) return null; // keine Antwort ist nicht dasselbe wie "kein Fehler"
+    const codes = new Set();
+    for (const { data } of answers) {
+      const start = '6789'.includes(protocol) ? 2 : 1; // CAN schickt zuerst die Anzahl
+      for (let i = start; i + 1 < data.length; i += 2) {
+        if (data[i] || data[i + 1]) codes.add(decodeDtc(data[i], data[i + 1]));
+      }
+    }
+    return [...codes];
+  }
+
+  function parseVin(messages, protocol) {
+    const parts = messages.filter((m) => m.data[0] === 0x49 && m.data[1] === 2);
+    if (!parts.length) return null;
+    const first = parts.filter((m) => m.ecu === parts[0].ecu);
+    const bytes = '6789'.includes(protocol)
+      ? first[0].data.slice(3)
+      : first.sort((x, y) => x.data[2] - y.data[2]).flatMap((m) => m.data.slice(3));
+    const vin = bytes.filter((c) => c > 32 && c < 127).map((c) => String.fromCharCode(c)).join('');
+    return vin.length === 17 ? vin : null;
+  }
+
+  // ---------- Istwerte ----------
+
+  const word = (d) => d[0] * 256 + d[1];
+  const pct = (d) => (d[0] * 100) / 255;
+  const temp = (d) => d[0] - 40;
+  const trim = (d) => (d[0] * 100) / 128 - 100;
+  const P = (pid, name, unit, len, digits, calc, std) => ({ pid, name, unit, len, digits, calc, std: !!std });
+
+  const PIDS = [
+    P(0x0c, 'Drehzahl', 'U/min', 2, 0, (d) => word(d) / 4, true),
+    P(0x0d, 'Geschwindigkeit', 'km/h', 1, 0, (d) => d[0], true),
+    P(0x05, 'Kühlmittel', '°C', 1, 0, temp, true),
+    P(0x5c, 'Motoröl', '°C', 1, 0, temp, true),
+    P(0x04, 'Motorlast', '%', 1, 0, pct, true),
+    P(0x0b, 'Saugrohrdruck (absolut)', 'mbar', 1, 0, (d) => d[0] * 10, true),
+    P(0x33, 'Luftdruck', 'mbar', 1, 0, (d) => d[0] * 10),
+    P(0x10, 'Luftmasse', 'g/s', 2, 1, (d) => word(d) / 100, true),
+    P(0x0f, 'Ansaugluft', '°C', 1, 0, temp, true),
+    P(0x46, 'Außentemperatur', '°C', 1, 0, temp),
+    P(0x11, 'Drosselklappe', '%', 1, 0, pct),
+    P(0x49, 'Gaspedal', '%', 1, 0, pct),
+    P(0x0e, 'Zündwinkel vor OT', '°', 1, 1, (d) => d[0] / 2 - 64),
+    P(0x06, 'Gemisch kurzfristig, Bank 1', '%', 1, 1, trim),
+    P(0x07, 'Gemisch langfristig, Bank 1', '%', 1, 1, trim),
+    P(0x08, 'Gemisch kurzfristig, Bank 2', '%', 1, 1, trim),
+    P(0x09, 'Gemisch langfristig, Bank 2', '%', 1, 1, trim),
+    P(0x14, 'Lambdasonde 1, Bank 1', 'V', 2, 2, (d) => d[0] / 200),
+    P(0x15, 'Lambdasonde 2, Bank 1', 'V', 2, 2, (d) => d[0] / 200),
+    P(0x0a, 'Kraftstoffdruck', 'bar', 1, 2, (d) => (d[0] * 3) / 100),
+    P(0x23, 'Raildruck', 'bar', 2, 0, (d) => word(d) / 10),
+    P(0x5e, 'Verbrauch', 'l/h', 2, 1, (d) => word(d) / 20),
+    P(0x2f, 'Tankinhalt', '%', 1, 0, pct),
+    P(0x2c, 'AGR Sollwert', '%', 1, 0, pct),
+    P(0x3c, 'Katalysator, Bank 1', '°C', 2, 0, (d) => word(d) / 10 - 40),
+    P(0x42, 'Spannung Steuergerät', 'V', 2, 1, (d) => word(d) / 1000, true),
+    P(0x1f, 'Laufzeit seit Start', 'min', 2, 0, (d) => word(d) / 60),
+    P(0x21, 'Strecke mit Motorleuchte', 'km', 2, 0, word),
+    P(0x31, 'Strecke seit Löschen', 'km', 2, 0, word),
+  ];
+
+  // ---------- ELM327 ----------
+
+  class Elm {
+    constructor(transport) {
+      this.transport = transport;
+      this.protocol = '6';
+      this.buffer = '';
+      this.pending = null;
+      this.queue = Promise.resolve();
+      this.closed = false;
+      this.onclose = null;
+      transport.ondata = (text) => this._receive(text);
+      transport.onclose = () => this._closed('Verbindung zum Adapter getrennt.');
+    }
+
+    _receive(text) {
+      this.buffer += text;
+      const end = this.buffer.indexOf('>');
+      if (end < 0) return;
+      const reply = this.buffer.slice(0, end);
+      this.buffer = this.buffer.slice(end + 1);
+      if (this.pending) this.pending.resolve(reply);
+    }
+
+    _closed(reason) {
+      if (this.closed) return;
+      this.closed = true;
+      if (this.pending) this.pending.reject(new Error(reason));
+      if (this.onclose) this.onclose(reason);
+    }
+
+    close(reason = 'Verbindung beendet.') {
+      this._closed(reason);
+      this.transport.close();
+    }
+
+    // Immer nur ein Befehl gleichzeitig, sonst bricht der ELM327 den vorigen ab.
+    send(cmd, timeout = 6000) {
+      const run = async () => {
+        if (this.closed) throw new Error('Keine Verbindung zum Adapter.');
+        this.buffer = '';
+        let timer;
+        try {
+          return await new Promise((resolve, reject) => {
+            this.pending = { resolve, reject };
+            timer = setTimeout(() => {
+              reject(new Error('Der Adapter antwortet nicht.'));
+              // Eine verspätete Antwort würde sonst dem nächsten Befehl zugeordnet.
+              this.close('Der Adapter antwortet nicht.');
+            }, timeout);
+            Promise.resolve(this.transport.write(cmd + '\r')).catch(reject);
+          });
+        } finally {
+          clearTimeout(timer);
+          this.pending = null;
+        }
+      };
+      const result = this.queue.then(run);
+      this.queue = result.catch(() => {});
+      return result;
+    }
+
+    async query(cmd, timeout) {
+      const raw = await this.send(cmd, timeout);
+      const error = findError(raw);
+      if (error) throw new Error(error);
+      return parseMessages(raw, this.protocol);
+    }
+
+    async init() {
+      await this.send('ATZ', 8000);
+      for (const cmd of ['ATE0', 'ATL0', 'ATS0', 'ATH1', 'ATSP0']) await this.send(cmd);
+      const raw = await this.send('0100', 30000); // sucht das passende Protokoll
+      const error = findError(raw);
+      if (error) throw new Error(error);
+      if (/NO DATA/i.test(raw)) throw new Error('Das Auto antwortet nicht. Ist die Zündung an?');
+      const dpn = (await this.send('ATDPN')).toUpperCase().replace(/[^0-9A-F]/g, '');
+      this.protocol = dpn.slice(-1) || '6';
+      if (!parseMessages(raw, this.protocol).some((m) => m.data[0] === 0x41)) {
+        throw new Error('Die Antwort des Autos war nicht lesbar. Bitte erneut verbinden.');
+      }
+    }
+
+    async pid(pid) {
+      const messages = (await this.query('01' + hex(pid)))
+        .filter((m) => m.data[0] === 0x41 && m.data[1] === pid)
+        .sort((a, b) => (a.ecu < b.ecu ? -1 : 1)); // Motorsteuergerät hat die niedrigste Adresse
+      return messages.map((m) => m.data.slice(2));
+    }
+
+    async supportedPids() {
+      const found = new Set();
+      for (let base = 0; base <= 0x40; base += 0x20) {
+        const answers = await this.pid(base);
+        for (const d of answers) {
+          for (let i = 0; i < 32; i++) if ((d[i >> 3] >> (7 - (i & 7))) & 1) found.add(base + i + 1);
+        }
+        if (!found.has(base + 0x20)) break;
+      }
+      return found;
+    }
+
+    async value(def) {
+      const d = (await this.pid(def.pid)).find((x) => x.length >= def.len);
+      return d ? def.calc(d) : null;
+    }
+
+    async status() {
+      const answers = (await this.pid(1)).filter((d) => d.length >= 4);
+      return answers.length ? { mil: answers.some((d) => d[0] & 0x80) } : null;
+    }
+
+    async dtcs(mode) {
+      return parseDtcs(await this.query(hex(mode), 12000), mode, this.protocol);
+    }
+
+    async clearDtcs() {
+      const answers = await this.query('04', 12000);
+      return answers.some((m) => m.data[0] === 0x44);
+    }
+
+    async vin() { return parseVin(await this.query('0902', 12000), this.protocol); }
+
+    async voltage() {
+      const m = (await this.send('ATRV')).match(/\d+(\.\d+)?/);
+      return m ? parseFloat(m[0]) : null;
+    }
+  }
+
+  // ---------- Bluetooth Low Energy ----------
+
+  const SERVICES = [
+    0xfff0, 0xffe0, 0x18f0, 0xae00, 0xae30,
+    'e7810a71-73ae-499d-8c15-faa9aef0c3f2',
+    '49535343-fe7d-4ae5-8fa9-9fafd205e455',
+    '6e400001-b5a3-f393-e0a9-e50e24dcca9e',
+  ];
+
+  class BleTransport {
+    constructor(device, input, output) {
+      this.device = device;
+      this.output = output;
+      const decoder = new TextDecoder();
+      this._data = (e) => this.ondata && this.ondata(decoder.decode(e.target.value));
+      this._gone = () => this.onclose && this.onclose();
+      this.input = input;
+      input.addEventListener('characteristicvaluechanged', this._data);
+      device.addEventListener('gattserverdisconnected', this._gone);
+    }
+
+    async write(text) {
+      const bytes = new TextEncoder().encode(text);
+      const c = this.output;
+      for (let i = 0; i < bytes.length; i += 20) {
+        const part = bytes.slice(i, i + 20);
+        if (c.properties.write && c.writeValueWithResponse) await c.writeValueWithResponse(part);
+        else if (!c.properties.write && c.writeValueWithoutResponse) await c.writeValueWithoutResponse(part);
+        else await c.writeValue(part);
+      }
+    }
+
+    release() {
+      this.input.removeEventListener('characteristicvaluechanged', this._data);
+      this.device.removeEventListener('gattserverdisconnected', this._gone);
+    }
+
+    close() {
+      this.release();
+      if (this.device.gatt.connected) this.device.gatt.disconnect();
+    }
+  }
+
+  // Adapter nutzen verschiedene Kanäle. Es wird der genommen, der auf ATI antwortet.
+  async function answers(transport) {
+    return new Promise((resolve) => {
+      let text = '';
+      const timer = setTimeout(() => resolve(false), 2500);
+      const done = (ok) => { clearTimeout(timer); resolve(ok); };
+      transport.ondata = (t) => { text += t; if (text.includes('>')) done(true); };
+      transport.onclose = () => done(false);
+      transport.write('ATI\r').catch(() => done(false));
+    });
+  }
+
+  async function connectBle(onStep) {
+    if (!navigator.bluetooth) throw new Error('Dieser Browser kann kein Bluetooth.');
+    const device = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: SERVICES });
+    try {
+      onStep('Adapter wird verbunden …');
+      const server = await device.gatt.connect();
+      for (const service of await server.getPrimaryServices()) {
+        const chars = await service.getCharacteristics();
+        const inputs = chars.filter((c) => c.properties.notify || c.properties.indicate);
+        const outputs = chars.filter((c) => c.properties.write || c.properties.writeWithoutResponse);
+        for (const input of inputs) {
+          try { await input.startNotifications(); } catch (e) { continue; }
+          for (const output of outputs) {
+            const transport = new BleTransport(device, input, output);
+            if (await answers(transport)) return transport;
+            transport.release();
+          }
+        }
+      }
+      throw new Error('Dieses Gerät antwortet nicht wie ein ELM327-Adapter.');
+    } catch (e) {
+      if (device.gatt.connected) device.gatt.disconnect();
+      throw e;
+    }
+  }
+
+  // ---------- Demo-Auto: antwortet mit denselben Rohdaten wie ein echter Adapter ----------
+
+  class DemoTransport {
+    constructor() {
+      this.start = Date.now();
+      this.stored = [0x02, 0x99, 0x01, 0x71];
+      this.waiting = [0x04, 0x20];
+    }
+
+    write(text) {
+      const reply = this._reply(text.trim());
+      setTimeout(() => {
+        if (!this.ondata) return;
+        const all = reply + '\r\r>';
+        for (let i = 0; i < all.length; i += 20) this.ondata(all.slice(i, i + 20));
+      }, 35);
+      return Promise.resolve();
+    }
+
+    close() { this.ondata = null; }
+
+    _frames(ecu, data) {
+      const line = (b) => ecu + b.map(hex).join('');
+      const pad = (b) => b.concat(Array(8 - b.length).fill(0));
+      if (data.length < 8) return line(pad([data.length, ...data]));
+      const out = [line([0x10 | (data.length >> 8), data.length & 255, ...data.slice(0, 6)])];
+      for (let i = 6, n = 1; i < data.length; i += 7, n++) out.push(line(pad([0x20 | (n & 15), ...data.slice(i, i + 7)])));
+      return out.join('\r');
+    }
+
+    _reply(cmd) {
+      if (cmd === 'ATZ' || cmd === 'ATI') return 'ELM327 v1.5';
+      if (cmd === 'ATDPN') return 'A6';
+      if (cmd === 'ATRV') return '14.1V';
+      if (cmd.startsWith('AT')) return 'OK';
+      if (cmd === '04') { this.stored = []; this.waiting = []; return this._frames('7E8', [0x44]); }
+      if (cmd === '03') {
+        return this._frames('7E8', [0x43, this.stored.length / 2, ...this.stored]) + '\r' + this._frames('7E9', [0x43, 0]);
+      }
+      if (cmd === '07') return this._frames('7E8', [0x47, this.waiting.length / 2, ...this.waiting]);
+      if (cmd === '0A') return 'NO DATA';
+      if (cmd === '0902') {
+        return this._frames('7E8', [0x49, 2, 1, ...[...'WVWZZZDEM0ZZ00001'].map((c) => c.charCodeAt(0))]);
+      }
+      const pid = parseInt(cmd.slice(2), 16);
+      const d = this._pid(pid);
+      return cmd.startsWith('01') && d ? this._frames('7E8', [0x41, pid, ...d]) : 'NO DATA';
+    }
+
+    _pid(pid) {
+      const t = (Date.now() - this.start) / 1000;
+      const gas = Math.max(0, Math.sin(t / 3)) ** 2;
+      const w = (n) => [Math.floor(n / 256) & 255, Math.floor(n) & 255];
+      const values = {
+        0x01: [this.stored.length ? 0x80 | (this.stored.length / 2) : 0, 7, 0xe5, 0],
+        0x04: [50 + gas * 170], 0x05: [40 + Math.min(90, 72 + t / 4)], 0x06: [134 + 4 * Math.sin(t)], 0x07: [150],
+        0x0b: [34 + gas * 130], 0x0c: w((820 + gas * 2600 + 12 * Math.sin(t * 5)) * 4), 0x0d: [gas * 88],
+        0x0e: [148 + gas * 30], 0x0f: [40 + 24], 0x10: w((3.2 + gas * 62) * 100), 0x11: [36 + gas * 160],
+        0x1f: w(t + 600), 0x21: w(143), 0x2f: [158], 0x31: w(1204), 0x33: [98], 0x42: w(14080 + 60 * Math.sin(t)),
+        0x46: [40 + 11], 0x49: [38 + gas * 170], 0x5c: [40 + Math.min(96, 64 + t / 5)], 0x5e: w((0.9 + gas * 17) * 20),
+      };
+      if (pid % 0x20 === 0) {
+        const bits = [0, 0, 0, 0];
+        for (let i = 1; i <= 32; i++) {
+          if (values[pid + i] || (i === 32 && pid < 0x40)) bits[(i - 1) >> 3] |= 128 >> ((i - 1) & 7);
+        }
+        return bits;
+      }
+      return values[pid] && values[pid].map(Math.floor);
+    }
+  }
+
+  root.OBD = { Elm, DemoTransport, connectBle, PIDS, parseMessages, parseDtcs, parseVin, decodeDtc, findError };
+})(window);

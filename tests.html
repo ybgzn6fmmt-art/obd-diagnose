@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="de">
+<meta charset="utf-8">
+<title>OBD Diagnose: Tests</title>
+<pre id="out"></pre>
+<script src="obd.js"></script>
+<script src="codes.js"></script>
+<script>
+(async () => {
+  const { Elm, DemoTransport, PIDS, parseMessages, parseDtcs, parseVin, decodeDtc, findError } = OBD;
+  const lines = []; let failed = 0;
+  const eq = (name, got, want) => {
+    const ok = JSON.stringify(got) === JSON.stringify(want);
+    if (!ok) failed++;
+    lines.push((ok ? 'ok      ' : 'FEHLER  ') + name + (ok ? '' : `: ${JSON.stringify(got)} statt ${JSON.stringify(want)}`));
+  };
+  const calc = (pid, d) => PIDS.find((p) => p.pid === pid).calc(d);
+
+  eq('Code P0133', decodeDtc(0x01, 0x33), 'P0133');
+  eq('Code U0100', decodeDtc(0xc1, 0x00), 'U0100');
+  eq('Code C1234', decodeDtc(0x52, 0x34), 'C1234');
+  eq('CAN 11 Bit', parseMessages('7E8 04 41 0C 1A F8 00 00 00\r', '6'), [{ ecu: '7E8', data: [0x41, 0x0c, 0x1a, 0xf8] }]);
+  eq('CAN 29 Bit', parseMessages('18DAF11003410D32', '7'), [{ ecu: '18DAF110', data: [0x41, 0x0d, 0x32] }]);
+  eq('SEARCHING wird entfernt', parseMessages('SEARCHING...\r7E803410D32', '6').length, 1);
+  eq('SEARCHING in derselben Zeile', parseMessages('SEARCHING...7E803410D32', '6').length, 1);
+  const mixed = '7E8100A430401330171\r7E902430000000000\r7E82102990420000000';
+  eq('Mehrere Frames und Steuergeräte', parseDtcs(parseMessages(mixed, '6'), 3, '6'), ['P0133', 'P0171', 'P0299', 'P0420']);
+  eq('Fehlender Frame wird verworfen', parseMessages('7E8100A430401330171\r7E82202990420000000', '6'), []);
+  eq('Älteres Protokoll', parseDtcs(parseMessages('486B104301330000000066', '3'), 3, '3'), ['P0133']);
+  eq('Kein Fehler', parseDtcs(parseMessages('7E8024300', '6'), 3, '6'), []);
+  eq('Keine Antwort ist nicht "kein Fehler"', parseDtcs(parseMessages('NO DATA', '6'), 3, '6'), null);
+  eq('Ablehnung ist keine Antwort', parseDtcs(parseMessages('7E8037F0311', '6'), 3, '6'), null);
+  eq('Verbindungsfehler', !!findError('SEARCHING...\rUNABLE TO CONNECT'), true);
+  eq('BUS INIT OK ist kein Fehler', findError('BUS INIT: ...OK\r486B104100BE3EB811FA'), null);
+  eq('Drehzahl', calc(0x0c, [0x1a, 0xf8]), 1726);
+  eq('Kühlmittel', calc(0x05, [0x7b]), 83);
+  eq('Gemisch neutral', calc(0x06, [128]), 0);
+  eq('Raildruck', calc(0x23, [0x0b, 0xb8]), 300);
+  eq('Herstellercode', describeCode('P1234').includes('herstellereigener'), true);
+
+  const car = new Elm(new DemoTransport());
+  await car.init();
+  eq('Demo: Protokoll', car.protocol, '6');
+  const pids = await car.supportedPids();
+  eq('Demo: Istwerte über 0x40', pids.has(0x5c) && pids.has(0x0c), true);
+  eq('Demo: VIN', await car.vin(), 'WVWZZZDEM0ZZ00001');
+  const both = await Promise.all([car.dtcs(3), car.dtcs(7)]);
+  eq('Demo: gleichzeitige Abfragen', both, [['P0299', 'P0171'], ['P0420']]);
+  eq('Demo: löschen', await car.clearDtcs(), true);
+  eq('Demo: danach leer', await car.dtcs(3), []);
+
+  const dead = new Elm({ write: async () => {}, close() {} });
+  eq('Stummer Adapter', await dead.send('ATZ', 50).catch((e) => e.message), 'Der Adapter antwortet nicht.');
+  eq('Danach getrennt', dead.closed, true);
+
+  lines.push('', failed ? `${failed} FEHLGESCHLAGEN` : 'Alle Tests bestanden');
+  document.getElementById('out').textContent = lines.join('\n');
+})();
+</script>
+</html>

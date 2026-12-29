@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>OBD Diagnose</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>OBD Diagnose</h1>
+  <p id="state" role="status">Nicht verbunden</p>
+  <button id="disconnect" class="quiet" hidden>Trennen</button>
+</header>
+
+<main>
+  <section id="view-start">
+    <h2>Mit dem Auto verbinden</h2>
+    <ol>
+      <li>Adapter in die OBD2-Buchse stecken, meist unter dem Lenkrad.</li>
+      <li>Zündung einschalten.</li>
+      <li>Auf Verbinden tippen und den Adapter auswählen, oft „OBDII“, „V-LINK“ oder „IOS-Vlink“.</li>
+    </ol>
+    <p id="nobt" class="note" hidden>Dieser Browser kann kein Bluetooth. Öffne diese Seite auf dem iPhone in der kostenlosen App „Bluefy“. Die Demo läuft auch hier.</p>
+    <p id="error" class="note bad" role="alert" hidden></p>
+    <button id="connect" class="main">Verbinden</button>
+    <button id="demo">Demo ohne Auto starten</button>
+  </section>
+
+  <section id="view-codes" hidden>
+    <div class="row"><h2>Fehlercodes</h2><button id="reload" class="quiet">Neu auslesen</button></div>
+    <div id="codes" aria-live="polite"></div>
+    <button id="clear" class="danger" hidden>Fehlercodes löschen</button>
+  </section>
+
+  <section id="view-live" hidden>
+    <div class="row"><h2>Istwerte</h2><button id="choose" class="quiet">Auswählen</button></div>
+    <div id="picker" hidden></div>
+    <div id="tiles"></div>
+    <p class="hint">Je weniger Werte ausgewählt sind, desto schneller aktualisieren sie sich. Während der Fahrt nur vom Beifahrer bedienen lassen.</p>
+  </section>
+
+  <section id="view-car" hidden>
+    <h2>Fahrzeug</h2>
+    <dl id="car"></dl>
+    <p class="hint">Die Daten bleiben auf deinem Gerät.</p>
+  </section>
+</main>
+
+<nav id="tabs" hidden>
+  <button data-view="codes">Fehlercodes</button>
+  <button data-view="live">Istwerte</button>
+  <button data-view="car">Fahrzeug</button>
+</nav>
+
+<dialog id="ask">
+  <h2>Fehlercodes löschen?</h2>
+  <p>Notiere dir die Codes vorher. Gelöschte Codes und die zugehörigen Messdaten lassen sich nicht zurückholen. Auch die Abgas-Selbsttests werden zurückgesetzt, das kann bei einer anstehenden HU/AU stören.</p>
+  <p>Zündung an, Motor aus. Besteht die Ursache weiter, kommt der Fehler wieder.</p>
+  <button id="ask-yes" class="danger">Löschen</button>
+  <button id="ask-no">Abbrechen</button>
+</dialog>
+
+<script src="obd.js"></script>
+<script src="codes.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
