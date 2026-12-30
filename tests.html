@@ -114,6 +114,77 @@
     eq(`Kopplung nie bestätigt, ${title}`, await OBD.connectBle(() => {}, { pause: 5 }).then(() => 'verbunden', (e) => /^Der Adapter hat die Verbindung nicht freigegeben/.test(e.message)), true);
     eq(`Danach schnell beendet, ${title}`, performance.now() - started < 3000, true);
   }
+  // iOS bricht einen hängenden Verbindungsaufbau nie von selbst ab. stuck: so oft hängt die genannte Stelle.
+  const never = () => new Promise(() => {});
+  for (const [title, where] of [['Verbinden', 'connect'], ['Lesen der Kanäle', 'chars'], ['Einschalten des Empfangs', 'notify']]) {
+    for (const name of ['OBDLink CX', 'IOS-Vlink']) {
+      const b = fakeBluetooth(true, { name });
+      const device = await b.requestDevice({ optionalServices: [] });
+      const connect = device.gatt.connect;
+      let stuck = 1; let cuts = 0;
+      const cut = device.gatt.disconnect;
+      device.gatt.disconnect = function () { cuts++; cut.call(this); };
+      device.gatt.connect = async () => {
+        if (where === 'connect' && stuck-- > 0) return never();
+        const server = await connect();
+        const [service] = await server.getPrimaryServices();
+        const chars = await service.getCharacteristics();
+        const start = chars[0].startNotifications;
+        const slow = Object.assign(Object.create(null), {
+          uuid: OBD.SERVICES[0],
+          getCharacteristics: () => {
+            if (where === 'chars' && stuck-- > 0) return never();
+            chars[0].startNotifications = () => (where === 'notify' && stuck-- > 0 ? never() : start());
+            return Promise.resolve(chars);
+          },
+        });
+        return { getPrimaryServices: async () => [slow] };
+      };
+      useBluetooth(b);
+      const ble = await OBD.connectBle(() => {}, { pause: 5, limit: 60 }).then((t) => new Elm(t), (e) => e);
+      const codes = ble instanceof Elm ? (await ble.init(), await ble.dtcs(3)) : ble.message;
+      eq(`Hängt beim ${title}, ${name}: neuer Versuch klappt`, codes, ['P0299', 'P0171']);
+      if (where === 'connect') eq(`Hängender Versuch wird abgebrochen, ${name}`, cuts > 0, true);
+      if (ble instanceof Elm) ble.close();
+    }
+  }
+
+  // Strenger Kanal: ein zweiter Schreibzugriff vor der Bestätigung des ersten wird abgelehnt, wie beim OBDLink CX.
+  {
+    const b = fakeBluetooth(true, { name: 'OBDLink CX' });
+    const device = await b.requestDevice({ optionalServices: [] });
+    const connect = device.gatt.connect;
+    let busy = false; let clash = 0; let foreign = 0; let longest = 0;
+    device.gatt.connect = async () => {
+      const server = await connect();
+      const [service] = await server.getPrimaryServices();
+      const [input, output] = await service.getCharacteristics();
+      const write = output.writeValue;
+      const strict = { uuid: '0000fff2-0000-1000-8000-00805f9b34fb', properties: { write: true, writeWithoutResponse: true }, writeValueWithResponse: async (part) => {
+        if (busy) { clash++; throw new Error('GATT operation already in progress.'); }
+        busy = true;
+        longest = Math.max(longest, part.length);
+        await write(part);
+        await new Promise((r) => setTimeout(r, 50)); // Bestätigung kommt nach der Antwort
+        busy = false;
+      } };
+      const update = { uuid: '0000abcd-0000-1000-8000-00805f9b34fb', getCharacteristics: async () => [
+        Object.assign(new EventTarget(), { properties: { notify: true }, startNotifications: async () => { foreign++; } }),
+        { properties: { write: true }, writeValue: async () => { foreign++; } },
+      ] };
+      const broken = { uuid: OBD.SERVICES[1], getCharacteristics: async () => { throw new Error('nicht erlaubt'); } };
+      return { getPrimaryServices: async () => [update, broken, { uuid: OBD.SERVICES[0].toUpperCase(), getCharacteristics: async () => [input, strict] }] };
+    };
+    useBluetooth(b);
+    const ble = new Elm(await OBD.connectBle(() => {}, { pause: 5 }));
+    await ble.init();
+    eq('Bestätigung kommt nach der Antwort: kein Schreibzugriff zu früh', [await ble.dtcs(3), clash], [['P0299', 'P0171'], 0]);
+    await ble.send('STPXH:200,D:1FC00010000301,R:1');
+    eq('Lange Befehle in Stücken von höchstens 20 Byte', longest, 20);
+    eq('Fremde Dienste des Adapters bleiben unberührt', foreign, 0);
+    ble.close();
+  }
+
   const refuse = async (reason) => {
     useBluetooth({ requestDevice: async () => { throw reason; } });
     return OBD.connectBle(() => {}).catch((e) => [e.message, e.noDevice]);

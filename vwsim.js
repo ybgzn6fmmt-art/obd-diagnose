@@ -260,6 +260,9 @@
         hang: null,
         wake: 'char',       // 'char': jedes Zeichen bricht ab, 'reset': erst ATZ hilft, 'never': nur Abziehen hilft
         partial: false,     // true: schon empfangene Zeilen kommen vor dem Hänger noch an
+        // Adapter mit STN-Chip wie der OBDLink CX: ST-Befehle, strenge Filter, schläft nach 10 Minuten ein.
+        stn: false,
+        refuse: null,       // Muster für Befehle, die dieser Adapter mit "?" ablehnt
       }, options);
       this.modules = MODULES.map((def) => new Module(this, def));
       if (this.opt.many) this.modules.find((m) => m.number === 0x09).dtcs = Array.from({ length: 40 }, (_, i) => [1490 + i, i % 3 ? 0x24 : 0x6a]);
@@ -267,7 +270,8 @@
       this.requests = [];   // jede vollständige KWP2000-Anfrage
       this.frames = [];     // Busmitschnitt, begrenzt
       this.commands = [];   // Befehle an den Adapter, begrenzt
-      this.stats = { repeats: 0, closedByModule: 0, idleClosed: 0, setupExpired: 0, sequenceErrors: 0, badLength: 0, unclosed: 0, stopped: 0, missed: 0, hangs: 0, woken: 0 };
+      this.stats = { repeats: 0, closedByModule: 0, idleClosed: 0, setupExpired: 0, sequenceErrors: 0, badLength: 0, unclosed: 0, stopped: 0, missed: 0, hangs: 0, woken: 0, naps: 0, flow: 0, padded: 0 };
+      this.lastInput = 0;
       this.time = 0;        // Uhr des Busses
       this.events = [];
       this.listen = null;
@@ -326,6 +330,16 @@
 
     _input(text) {
       if (this.closed) return;
+      const idle = this._now() - this.lastInput;
+      this.lastInput = this._now();
+      if (this.opt.stn && idle > 600000) {
+        // Das erste Zeichen weckt nur, dann startet der Chip neu und meldet sich mit seiner Begrüßung.
+        this.stats.naps++;
+        this._reset();
+        this.input = '';
+        this._deliver('ELM327 v1.4b', this._now() + 20);
+        return;
+      }
       if (this.job && this.job.hung) {
         if (this.opt.wake === 'never') return;
         if (this.opt.wake === 'reset') {
@@ -420,12 +434,14 @@
     }
 
     _accepts(id) {
+      const standard = id >= 0x7e8 && id <= 0x7ef;
+      if (this.opt.stn && !standard && !this.pass.some(([p, m]) => (id & m) === (p & m))) return false;
       if (this.cra) return hex(id, 3).split('').every((c, i) => this.cra[i] === 'X' || this.cra[i] === c);
       if (this.cf != null || this.cm != null) {
         const mask = this.cm == null ? 0x7ff : this.cm;
         return (id & mask) === ((this.cf || 0) & mask);
       }
-      return id >= 0x7e8 && id <= 0x7ef;
+      return standard;
     }
 
     _toTester(id, data) {
@@ -437,6 +453,8 @@
         return;
       }
       this._record('<-', id, data);
+      // Automatische Flusskontrolle: Der Adapter hält das für eine lange genormte Nachricht und sendet dazwischen.
+      if (this.cfc && this.protocol === '6' && !this.raw && id < 0x700 && data[0] >> 4 === 1) this.stats.flow++;
       w.lines.push(this._line(hex(id, 3), data));
       w.deadline = this.time + w.window; // das Fenster beginnt mit jedem Frame neu
       if (w.count && w.lines.length >= w.count) w.full = true;
@@ -476,10 +494,47 @@
         echo: true, linefeed: false, spaces: true, headers: false, dlc: false, responses: true,
         protocol: '0', auto: true, connected: false, adaptive: 1, st: 0x32, caf: true, variable: false,
         header: null, cra: null, cf: null, cm: null, pb: [0xe0, 0x04],
+        raw: false, cfc: true, pass: [],
       });
     }
 
+    // Neues Protokoll: Laut Handbuch überschreibt STP den CAN-Filter, nach ATSP bleibt ein selbst gesetzter bestehen.
+    // Ob Durchlassfilter und Länge erhalten bleiben, steht dort nicht. Hier gehen sie verloren, das ist der strengere Fall.
+    _preset(raw) {
+      this.raw = raw;
+      if (this.opt.stn) Object.assign(this, { variable: raw, pass: [] }, raw && { cra: null, cf: null, cm: null });
+      this._dropLine();
+    }
+
+    // ST-Befehle nach dem Handbuch des Herstellers, nur was die App braucht
+    _st(c, t) {
+      const say = (text) => { this._runUntil(t + 3); return { text, done: this.time }; };
+      let m;
+      if (c === 'I') return say('STN2310 v5.10.3');
+      if (c === 'DI') return say('OBDLink CX r1.0');
+      if (c === 'P31') {
+        this.protocol = '6';
+        this.auto = false;
+        this._preset(true);
+        return say('OK');
+      }
+      if ((m = /^F(?:AP|PA)([0-9A-F]{3,4}),([0-9A-F]{3,4})$/.exec(c))) {
+        this.pass.push([parseInt(m[1], 16), parseInt(m[2], 16)]);
+        return say('OK');
+      }
+      if ((m = /^PX(?:H:([0-9A-F]{3}),)?D:((?:[0-9A-F]{2})+)(?:,R:([1-9]))?$/.exec(c))) {
+        const { header } = this;
+        this.header = m[1] || header;
+        const result = this._request(m[2] + (m[3] || ''), t);
+        this.header = header;
+        return result;
+      }
+      return say('?');
+    }
+
     _execute(cmd, t) {
+      if (this.opt.refuse && this.opt.refuse.test(cmd)) return { text: '?', done: t + 3 };
+      if (this.opt.stn && cmd.startsWith('ST')) return this._st(cmd.slice(2), t);
       if (cmd.startsWith('AT')) {
         const [text, ms] = this._at(cmd.slice(2));
         this._runUntil(t + ms);
@@ -493,9 +548,10 @@
       const ok = ['OK', 3];
       const unknown = ['?', 3];
       let m;
-      if (c === 'Z' || c === 'WS') { this._reset(); return ['\r\rELM327 v1.5', c === 'Z' ? 900 : 60]; }
+      const version = this.opt.stn ? 'ELM327 v1.4b' : 'ELM327 v1.5';
+      if (c === 'Z' || c === 'WS') { this._reset(); return ['\r\r' + version, c === 'Z' ? 900 : 60]; }
       if (c === 'D') { const e = this.echo; this._reset(); this.echo = e; return ok; }
-      if (c === 'I') return ['ELM327 v1.5', 3];
+      if (c === 'I') return [version, 3];
       if (c === '@1') return ['OBDII to RS232 Interpreter', 3];
       if (c === 'RV') return [this.opt.ignition ? '12.4V' : '12.1V', 5];
       if ((m = /^([ELSHDR])([01])$/.exec(c))) {
@@ -513,9 +569,10 @@
       if ((m = /^(?:SP|TP)(A?)([0-9A-C])$/.exec(c)) || (m = /^(?:SP|TP)()(A)$/.exec(c))) {
         this.protocol = m[2];
         this.auto = m[2] === '0' || m[1] === 'A';
-        this._dropLine();
+        this._preset(false);
         return ok;
       }
+      if ((m = /^CFC([01])$/.exec(c))) { this.cfc = m[1] === '1'; return ok; }
       if (c === 'FI' || c === 'SI') {
         if (c === 'FI' ? this.protocol !== '5' : !'34'.includes(this.protocol)) return unknown;
         const [text, ms] = this._startLine();
@@ -574,7 +631,7 @@
       const user = this.protocol === 'B';
       if (user && (!this.opt.pb || this.pb[1] !== 0x01 || !(this.pb[0] & 0x80))) return wait('CAN ERROR', 120);
       if (!this.opt.ignition) return wait('CAN ERROR', 120);
-      const format = user ? (this.pb[0] & 15) === 1 && this.caf : this.caf;
+      const format = !this.raw && (user ? (this.pb[0] & 15) === 1 && this.caf : this.caf);
       if (data.length > (format ? 7 : 8)) return wait('?', 2);
       const variable = user ? !!(this.pb[0] & 0x40) || this.variable : this.variable || (!this.opt.pad && !this.caf);
       const frame = format ? [data.length, ...data] : data.slice();
@@ -588,7 +645,8 @@
       const header = parseInt((this.header || '7DF').slice(-3), 16) & 0x7ff;
       if (this.responses) this.listen = w;
       if (this.opt.vw) this._toCar(header, frame);
-      const obd = this.opt.obdCan && !user && this.caf && (header === 0x7df || header === 0x7e0);
+      if (!format && frame.length > data.length) this.stats.padded++;
+      const obd = this.opt.obdCan && !user && !this.raw && this.caf && (header === 0x7df || header === 0x7e0);
       if (obd) this._obdOnCan(data).forEach((f, k) => this._schedule(12 + 8 * k, () => this._toTester(0x7e8, f)));
       if (!this.responses) return { text: '', done: this.time };
       while (!w.full && this.events.length && this.events[0].t <= w.deadline) this._step();

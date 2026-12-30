@@ -12,6 +12,10 @@ Der Adapter muss Bluetooth Low Energy (Bluetooth 4.0 oder neuer) können.
 
 Verschlüsselte Adapter wie der OBDLink CX verlangen beim ersten Mal eine Kopplung. Sie geht nur in den ersten 5 Minuten nach dem Einstecken. Die App wartet, bis sie auf dem iPhone bestätigt ist.
 
+Der OBDLink CX hat einen STN-Chip. Die App erkennt ihn und nutzt dann eigene Befehle des Herstellers: rohes CAN mit freier Länge, eigene Filter und eine schnellere Antwort beim Verbindungsaufbau. Nach 10 Minuten ohne Befehl schläft der Adapter ein, die App weckt ihn und stellt ihn neu ein.
+
+Solange die App verbunden ist, bleibt der Bildschirm an. Sperrt sich das iPhone, bricht die Bluetooth-Verbindung ab.
+
 ## Ohne Auto testen
 
 Fahrzeugtyp auswählen und die Demo starten. Für VW antwortet ein nachgebauter Golf 5, alle Werte sind erfunden.
@@ -48,6 +52,7 @@ Als Nachschlagequellen für das VW-Protokoll, ohne übernommenen Code:
 
 - [jazdw.net/tp20](https://jazdw.net/tp20): Beschreibung von TP 2.0
 - [kyle799/obd2tool](https://github.com/kyle799/obd2tool): Erfahrungen mit TP 2.0 über einen ELM327 am echten Auto
+- OBDLink Family Reference and Programming Manual (OBDLink FRPM): Befehle und Filter der STN-Chips
 - [jazdw/vag-blocks](https://github.com/jazdw/vag-blocks): Steuergeräteliste und Messwertblöcke
 - [SenseiIssei/Caruspex, Issue 93](https://github.com/SenseiIssei/Caruspex/issues/93): TP 2.0 über Protokoll B an einem echten Audi
 - [gmenounos/kw1281test, Pull Request 199](https://github.com/gmenounos/kw1281test/pull/199): Adressen und Startarten des Motorsteuergeräts EDC16 an der K-Leitung

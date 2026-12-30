@@ -9,7 +9,7 @@
   const ENGINE = 0x01;
   const GEARBOX = 0x02;
   const AIRBAG = 0x15;
-  const VERSION = 6;
+  const VERSION = 7;
 
   let elm = null;
   let connecting = null; // Adapter, mit dem gerade erst das Auto gesucht wird
@@ -104,7 +104,32 @@
     $('demo').disabled = $('mode').disabled = $('engine-only').disabled = working;
     $('disconnect').textContent = working ? 'Abbrechen' : 'Trennen';
     $('disconnect').hidden = !(connecting || elm || held);
+    stayAwake(working || !!elm || !!held);
   }
+
+  // Sperrt sich das iPhone, hält iOS die Seite an und die Bluetooth-Verbindung bricht ab.
+  // Der erste Aufruf muss direkt beim Tippen auf „Verbinden“ kommen, sonst lehnt der Browser ihn ab.
+  let awake = null;
+  function stayAwake(on) {
+    if (on === !!awake) return;
+    if (!on) {
+      awake.then((lock) => lock && lock.release()).catch(() => {});
+      awake = null;
+      return;
+    }
+    awake = (async () => navigator.wakeLock.request('screen'))().catch(() => {
+      // Eigene Funktion von Bluefy als Ersatz. Was false bedeutet, ist nicht beschrieben, laut den meisten Projekten: anlassen.
+      try { navigator.bluetooth.setScreenDimEnabled(false); } catch (e) { /* dann geht der Bildschirm wie gewohnt aus */ }
+      return null;
+    });
+  }
+
+  // Im Hintergrund erlischt die Sperre von selbst.
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden || !awake) return;
+    stayAwake(false);
+    stayAwake(true);
+  });
 
   // Ab hier ist der Adapter verbunden und die Suche nach dem Auto läuft, abbrechbar.
   function begin(car) {
@@ -289,7 +314,7 @@
     const check = await car.diagnose(setState);
     if (car.closed) throw new Error(LOST);
     const engine = check.can === 'ok' || check.kline === 'ok';
-    const found = verdict(problem, check, engine);
+    const found = verdict(problem, check, engine, car.chip);
     car.note(`Prüfung: ${volts(check.voltage)}, CAN ${check.can}, K-Leitung ${check.kline}, Art ${problem.kind || 'unbekannt'}${problem.hung ? ' nach Hänger' : ''}, Meldung: ${errorText(problem)}`);
     car.note(`Vermutung: ${found.title}`);
     hold(car);
@@ -297,7 +322,7 @@
     showError({ ...found, engine, log: true });
   }
 
-  function verdict({ kind, hung }, { voltage, can, kline }, engine) {
+  function verdict({ kind, hung }, { voltage, can, kline }, engine, chip) {
     const weak = voltage != null && voltage < 11;
     const weakStep = weak && engine ? [`Der Adapter misst nur ${volts(voltage)}. Eine schwache Batterie kann die Verbindung stören.`] : [];
 
@@ -311,6 +336,13 @@
       };
     }
     if (engine && (kind === 'adapter' || can === 'hang' || hung)) {
+      if (chip) {
+        return {
+          title: 'Die übrigen Steuergeräte sind nicht erreichbar',
+          text: 'Der Motor antwortet, die Zündung ist also an. Dein Adapter ist für das VW-Protokoll gebaut, trotzdem hat es nicht geklappt. Du brauchst deshalb keinen anderen.',
+          steps: ['Zieh den Adapter ab, warte 10 Sekunden, steck ihn wieder fest ein und verbinde neu.', ...weakStep, SEND_LOG],
+        };
+      }
       return {
         title: 'Dein Adapter kann das VW-Protokoll wohl nicht',
         text: `Der Motor antwortet, die Zündung ist also an. ${can === 'hang'
@@ -599,7 +631,7 @@
     $('scan').textContent = bus.engineOnly ? 'Motor auslesen' : 'Alle auslesen';
     $('scan-intro').textContent = bus.engineOnly
       ? 'Dein Adapter erreicht nur den Motor. Die App liest dort die VW-Fehlercodes, unter „Messwerte“ findest du Ladedruck, Luftmasse und mehr. Es wird nur gelesen, nichts gelöscht oder verändert.'
-      : 'Die App fragt nacheinander alle verbauten Steuergeräte nach gespeicherten Fehlern. Das kann einige Minuten dauern. Es wird nur gelesen, nichts gelöscht oder verändert.';
+      : 'Die App fragt nacheinander alle verbauten Steuergeräte nach gespeicherten Fehlern. Das kann einige Minuten dauern, lass die App so lange offen. Es wird nur gelesen, nichts gelöscht oder verändert.';
     $('scan-intro').hidden = false;
     $('scan-summary').hidden = $('copy-report').hidden = $('no-gearbox').hidden = true;
   }
@@ -681,7 +713,10 @@
 
   const NO_TEXT = 'Keine Beschreibung in der App. Suche nach dem Code zusammen mit VW.';
   const reason = (res) => res.error || 'Das Steuergerät hat nicht geantwortet.';
-  const partLine = (m, res) => [address(m), res.part, res.component].map((x) => String(x || '').trim()).filter(Boolean).join(', ');
+  // Manche Kombiinstrumente nennen im Gerätenamen die Fahrgestellnummer und die Nummer der Wegfahrsperre.
+  // Beides gehört nicht in einen Bericht, den man weitergibt.
+  const withoutIds = (x) => String(x || '').replace(/[A-HJ-NPR-Z0-9]{13}\d{4}|[A-Z]{2}[A-Z0-9]\dZ\d[A-Z]\d{7}/g, '').replace(/\s+/g, ' ').trim();
+  const partLine = (m, res) => [address(m), res.part, res.component].map(withoutIds).filter(Boolean).join(', ');
 
   function fault(m, c) {
     const d = window.VWDATA.describe(m.number, c.code);
@@ -872,6 +907,7 @@
     const box = $('adapter');
     const fill = (volt) => box.replaceChildren(
       row('Spannung am Adapter', volt),
+      row('Chip im Adapter', car.chip || 'Kein OBDLink-Chip erkannt'),
       row('Verbindung', link),
       row('Gefundene Steuergeräte', moduleList ? String(moduleList.length) : 'Noch nicht gesucht'),
     );
@@ -893,7 +929,7 @@
   $('nobt').hidden = !!navigator.bluetooth;
   $('connect').disabled = !navigator.bluetooth;
   $('connect').onclick = () => connect((chosen) => connectBle(setState, { chosen }), false);
-  $('demo').onclick = () => connect(async () => (mode === 'vw' ? new window.GolfSim() : new DemoTransport()), true);
+  $('demo').onclick = () => connect(async () => (mode === 'vw' ? new window.GolfSim({ stn: true }) : new DemoTransport()), true);
   $('disconnect').onclick = disconnect;
   $('engine-only').onclick = engineOnly;
   $('reload').onclick = () => readCodes();

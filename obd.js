@@ -136,7 +136,10 @@
   // ---------- ELM327 ----------
 
   const BASICS = ['ATE0', 'ATL0', 'ATS0', 'ATH1'];
-  const CLOCK = { now: () => performance.now(), sleep: (ms) => new Promise((r) => setTimeout(r, ms)) };
+  const CLOCK = { now: () => Date.now(), sleep: (ms) => new Promise((r) => setTimeout(r, ms)) };
+  // OBDLink-Adapter schlafen nach 10 Minuten ohne Befehl ein. Der nächste Befehl weckt sie nur, geht dabei
+  // verloren, und alle Einstellungen sind weg. Deshalb wird nach einer langen Pause erst geweckt.
+  const NAP = 9 * 60000;
   // So lange hält ein Steuergerät die K-Leitung nach der letzten Nachricht offen. Vorher nimmt es keinen neuen Start an.
   const LINE_QUIET = 5500;
 
@@ -153,6 +156,9 @@
       this.online = null; // Nummer des Protokolls, über das gerade ein Steuergerät antwortet
       this.lineEnd = -Infinity; // wann die letzte Verbindung über die K-Leitung endete
       this.clock = transport.clock || CLOCK;
+      this.chip = undefined; // Kennung eines STN-Chips, wie er in OBDLink-Adaptern steckt, sonst null
+      this.lastUsed = this.clock.now();
+      this.naps = 0; // so oft hat der Adapter seine Einstellungen im Schlaf verloren
       this.timeScale = 1; // Tests verkürzen damit alle Wartezeiten
       this.log = [];
       this.started = Date.now();
@@ -238,8 +244,10 @@
     // Hängt der Adapter, trägt der Fehler hang = true. Die Verbindung bleibt dann benutzbar.
     send(cmd, timeout = 6000) {
       const run = async () => {
+        if (this.napping()) await this._rouse();
         this.fresh = false;
         const reply = await this._ask(cmd + '\r', timeout);
+        this.lastUsed = this.clock.now();
         if (reply !== null) return reply;
         await this._wake();
         const e = new Error('Der Adapter hat sich bei einer Abfrage aufgehängt.');
@@ -258,10 +266,41 @@
       return parseMessages(raw, this.protocol);
     }
 
+    // STN-Chips lassen sich ohne Neustart auf Werkseinstellung bringen. Das geht schneller,
+    // und die Bluetooth-Verbindung ist dabei sicher nicht in Gefahr.
     async reset() {
-      await this.send('ATZ', 8000);
+      if (this.chip === undefined) await this._findChip();
+      if (this.chip) await this.send('ATPC');
+      if (!this.chip || !/OK/i.test(await this.send('ATD'))) await this.send('ATZ', 8000);
       for (const cmd of BASICS) await this.send(cmd);
       this.fresh = true;
+    }
+
+    async _findChip() {
+      this.chip = null;
+      try {
+        const found = /STN\d+[^\r\n>]*/i.exec(await this.send('STI', 2000));
+        if (found) this.chip = found[0].trim().toUpperCase();
+      } catch (e) {
+        if (!e.hang) throw e;
+      }
+    }
+
+    napping() { return !!this.chip && !this.closed && this.clock.now() - this.lastUsed > NAP; }
+
+    async _rouse() {
+      this.note('Lange Pause, der Adapter wird geweckt');
+      this.lastUsed = this.clock.now();
+      this.naps++;
+      await this._wake();
+      for (const cmd of [...BASICS, 'ATSP' + this.protocol]) await this._ask(cmd + '\r', 2000);
+    }
+
+    // Weckt den Adapter, falls er schläft. Für Aufrufer, die danach selbst neu einstellen.
+    rouse() {
+      const result = this.queue.then(() => (this.napping() ? this._rouse() : null));
+      this.queue = result.catch(() => {});
+      return result;
     }
 
     async quiet() {
@@ -296,7 +335,7 @@
 
     // Nur fürs Protokoll: Daran lässt sich erkennen, welcher Chip im Adapter steckt.
     async _identify() {
-      for (const cmd of ['AT@1', 'STI', 'ATPPS']) {
+      for (const cmd of ['AT@1', this.chip ? 'STDI' : 'ATPPS']) {
         try {
           await this.send(cmd, 2000);
         } catch (e) {
@@ -432,9 +471,17 @@
       this.input = input;
       input.addEventListener('characteristicvaluechanged', this._data);
       device.addEventListener('gattserverdisconnected', this._gone);
+      this.writing = Promise.resolve();
     }
 
-    async write(text) {
+    // Die Antwort kann eintreffen, bevor das Schreiben bestätigt ist. Ein zweiter Schreibzugriff würde dann abgelehnt.
+    write(text) {
+      const result = this.writing.then(() => this._write(text));
+      this.writing = result.catch(() => {});
+      return result;
+    }
+
+    async _write(text) {
       const bytes = new TextEncoder().encode(text);
       const c = this.output;
       for (let i = 0; i < bytes.length; i += 20) {
@@ -461,8 +508,14 @@
     return new Promise((resolve) => {
       let text = '';
       const done = (result) => { clearTimeout(timer); resolve(result); };
-      const timer = setTimeout(() => done(text ? 'nur Teile: ' + text.trim() : 'stumm'), 2500);
-      transport.ondata = (t) => { text += t; if (text.includes('>')) done('ok'); };
+      let timer = setTimeout(() => done(text ? 'nur Teile: ' + text.trim() : 'stumm'), 2500);
+      // Frisch geweckte Adapter melden sich erst mit ihrer Begrüßung. Kurz warten, damit nichts davon nachkommt.
+      transport.ondata = (t) => {
+        text += t;
+        if (!text.includes('>')) return;
+        clearTimeout(timer);
+        timer = setTimeout(() => done('ok'), 200);
+      };
       transport.onclose = () => done('getrennt');
       transport.write('ATI\r').catch((e) => done('abgelehnt: ' + errorText(e)));
     });
@@ -489,21 +542,44 @@
   // Mitschnitt des letzten Verbindungsaufbaus, für den Fall, dass schon das Verbinden scheitert
   const bleLog = [];
 
+  // iOS kennt beim Verbinden keine Zeitgrenze, ohne eigene würde die App ewig warten.
+  function within(promise, ms, text) {
+    let timer;
+    const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(text)), ms); });
+    return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+  }
+
   // Sucht den Kanal, der antwortet. refused: Der Adapter hat Zugriffe abgelehnt, vielleicht fehlt noch die Kopplung.
-  async function findChannel(device, note) {
-    const server = await device.gatt.connect(); // kehrt sofort zurück, wenn die Verbindung noch steht
-    const services = await findServices(server);
+  // locked: Er hat ausdrücklich gesagt, dass sie fehlt.
+  async function findChannel(device, note, limit) {
+    const LATE = 'Der Adapter hat nicht rechtzeitig geantwortet.';
+    const server = await within(device.gatt.connect(), limit, LATE); // kehrt sofort zurück, wenn die Verbindung noch steht
+    const services = await within(findServices(server), limit, LATE);
     let refused = false;
-    for (const service of services) {
-      const chars = await service.getCharacteristics();
+    let locked = false;
+    const refuse = (text) => {
+      refused = true;
+      locked = locked || /auth|encr|pair|kopp/i.test(text);
+    };
+    // Bekannte OBD-Kanäle zuerst, damit kein fremder Dienst des Adapters Befehle abbekommt.
+    const rank = (s) => { const i = SERVICES.indexOf(String(s.uuid).toLowerCase()); return i < 0 ? SERVICES.length : i; };
+    for (const service of [...services].sort((a, b) => rank(a) - rank(b))) {
+      let chars;
+      try {
+        chars = await within(service.getCharacteristics(), limit, LATE);
+      } catch (e) {
+        if (!device.gatt.connected || errorText(e) === LATE) throw e;
+        note(`Dienst ${service.uuid || '?'} nicht lesbar: ${errorText(e)}`);
+        continue;
+      }
       const inputs = chars.filter((c) => c.properties.notify || c.properties.indicate);
       const outputs = chars.filter((c) => c.properties.write || c.properties.writeWithoutResponse);
       note(`Dienst ${service.uuid || '?'}: empfangen ${inputs.map((c) => c.uuid || '?').join(', ') || '-'}, senden ${outputs.map((c) => c.uuid || '?').join(', ') || '-'}`);
       for (const input of inputs) {
         try {
-          await input.startNotifications();
+          await within(input.startNotifications(), limit, LATE); // wartet, solange die Frage nach der Kopplung offen ist
         } catch (e) {
-          refused = true;
+          refuse(errorText(e));
           note(`Empfang ${input.uuid || '?'} abgelehnt: ${errorText(e)}`);
           continue;
         }
@@ -513,15 +589,15 @@
           note(`ATI an ${output.uuid || '?'}: ${result}`);
           if (result === 'ok') return { transport };
           transport.release();
-          if (result.startsWith('abgelehnt')) refused = true;
+          if (result.startsWith('abgelehnt')) refuse(result);
         }
       }
     }
-    return { refused, empty: !services.length };
+    return { refused, locked, empty: !services.length };
   }
 
   // chosen wird gerufen, sobald in der Liste ein Gerät ausgewählt ist.
-  async function connectBle(onStep, { pause = 2000, chosen = () => {} } = {}) {
+  async function connectBle(onStep, { pause = 2000, limit = 30000, chosen = () => {} } = {}) {
     if (!navigator.bluetooth) throw new Error('Dieser Browser kann kein Bluetooth.');
     bleLog.length = 0;
     const started = Date.now();
@@ -544,25 +620,28 @@
     // Verschlüsselte Adapter wie der OBDLink CX lehnen alles ab, bis die Kopplung auf dem iPhone bestätigt ist.
     // Danach klappt derselbe Zugriff, manchmal erst nach einer kurzen Trennung. Deshalb mehrere Durchgänge.
     const secure = /obdlink/i.test(device.name || '');
-    const passes = secure ? 20 : 5;
+    let passes = secure ? 20 : 5;
+    const until = Date.now() + 180000;
     const PAIR = 'Fragt das iPhone nach einer Kopplung, tippe auf „Koppeln“ …';
     note(`Gerät „${device.name || 'ohne Namen'}“`);
     try {
       onStep(secure ? 'Adapter wird verbunden. ' + PAIR : 'Adapter wird verbunden …');
       let refused = false;
-      for (let pass = 1; pass <= passes; pass++) {
+      for (let pass = 1; pass <= passes && Date.now() < until; pass++) {
         if (pass > 1) {
-          onStep('Adapter wartet auf die Kopplung. ' + PAIR);
+          onStep(secure || refused ? 'Adapter wartet auf die Kopplung. ' + PAIR : 'Adapter wird noch einmal verbunden …');
           await new Promise((r) => setTimeout(r, pause));
         }
         let found;
         try {
-          found = await findChannel(device, note);
+          found = await findChannel(device, note, limit);
         } catch (e) {
           note(`Durchgang ${pass} abgebrochen: ${errorText(e)}`);
-          if (!secure && !refused) throw e;
+          try { device.gatt.disconnect(); } catch (x) { /* war schon getrennt */ } // beendet auch einen hängenden Versuch
+          if (!secure && !refused && pass === 3) throw e;
           continue;
         }
+        if (found.locked) passes = 20;
         if (found.transport) return found.transport;
         if (found.empty && !secure) {
           throw new Error(`„${device.name || 'Gerät ohne Namen'}“ hat keinen bekannten OBD-Kanal. War es der richtige Eintrag in der Liste?`);

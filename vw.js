@@ -30,6 +30,16 @@
     { name: 'ohne ATV1', own: false, count: false, plain: true },
   ];
 
+  // Für Adapter mit STN-Chip wie den OBDLink CX, nach dem Handbuch des Herstellers (OBDLink FRPM):
+  // STP31 ist rohes CAN mit freier Länge, ohne Umformung und ohne automatische Flusskontrolle.
+  // Protokoll B mit offenem Durchlassfilter ist der Weg, mit dem Caruspex einen echten Audi erreicht hat.
+  const STN_WAYS = [
+    { name: 'STN-Chip, rohes CAN', raw: true, count: true, pass: '0200,0600' },
+    { name: 'STN-Chip, Protokoll B', own: true, count: true, pass: '000,000' },
+    { name: 'STN-Chip, ATV1', own: false, count: true, pass: '0200,0600' },
+  ];
+  const waysFor = (elm) => (elm.chip ? STN_WAYS : WAYS);
+
   const hex = (bytes) => bytes.map((b) => b.toString(16).toUpperCase().padStart(2, '0')).join('');
   const setup = (address) => [address, 0xc0, 0x00, 0x10, 0x00, 0x03, 0x01];
 
@@ -98,7 +108,8 @@
       this.sentAt = 0;
       this.header = null;
       this.channel = null;
-      this.way = WAYS[0];
+      this.way = waysFor(elm)[0];
+      this.naps = elm.naps;
       this.useCount = true;
       this.countRefused = false; // Adapter lehnt den Antwortzähler mit "?" ab
       this.dirty = false; // Adapter war hängen geblieben oder anders eingestellt, erst zurücksetzen
@@ -128,13 +139,27 @@
 
     async _at(cmd) { return (await this._command(cmd)).includes('OK'); }
 
+    // Nach einer langen Pause hat der Adapter geschlafen und muss neu eingestellt werden.
+    async _refresh() {
+      await this.elm.rouse();
+      if (this.elm.naps === this.naps) return;
+      this.naps = this.elm.naps;
+      this.channel = null;
+      this.dirty = true;
+    }
+
     async _configure(way) {
       if (this.dirty) await this.elm.reset();
       this.dirty = false;
       this.way = way;
       this.useCount = way.count && !this.countRefused;
       this.header = this.filter = null;
-      if (way.own) {
+      this.ahead = false;
+      if (way.raw) {
+        if (!(await this._at('STP31'))) return false;
+        await this._at('ATV1'); // beides ist bei STP31 schon so gedacht, schadet aber nicht
+        await this._at('ATCAF0');
+      } else if (way.own) {
         if (!(await this._at('ATPBC001')) || !(await this._at('ATSPB'))) return false;
       } else {
         await this._at('ATSP6');
@@ -143,10 +168,21 @@
         else if (!(await this._at('ATV1'))) return false;
         await this._at('ATCAF0'); // Protokoll B ist mit C0 schon ohne Umformung eingestellt
       }
+      // Teile, die mit 1 beginnen, sehen für den Adapter wie genormte lange Nachrichten aus.
+      // Ohne diesen Befehl würde er mitten in die Antwort hinein selbst etwas senden.
+      await this._at('ATCFC0');
       await this._at('ATAT0');
       await this._at('ATST' + WAIT);
       // Ein weiter Filter spart den Filterwechsel zwischen Aufbau und Kanal, also Bluetooth-Zeit.
       this.wide = !way.own && this.useCount && (await this._at('ATCF200')) && (await this._at('ATCM600'));
+      // STN-Chips prüfen zusätzlich einen eigenen Durchlassfilter. Der Befehl heißt je nach Firmware anders.
+      if (way.pass && !(await this._at('STFAP' + way.pass))) await this._at('STFPA' + way.pass);
+      // Den Aufbau kann STPX mit eigenem Kopf senden. Dann steht der Kopf für den Kanal schon vorher,
+      // und die eilige Antwort A0 geht eine Bluetooth-Runde früher raus.
+      if (way.raw && (await this._at('ATSH' + USUAL_TX.toString(16)))) {
+        this.header = USUAL_TX;
+        this.ahead = true;
+      }
       if (way.plain) {
         // Nur fürs Protokoll: Nimmt das Gateway die Nachricht in der Länge an, die der Adapter daraus macht?
         this.header = SETUP_ID;
@@ -159,7 +195,8 @@
     }
 
     async _raw(id, bytes, count) {
-      if (this.header !== id) {
+      const direct = this.ahead && id === SETUP_ID;
+      if (!direct && this.header !== id) {
         await this._command('ATSH' + id.toString(16).toUpperCase());
         this.header = id;
       }
@@ -171,8 +208,15 @@
         this.filter = listen;
       }
       this.sentAt = this.clock.now();
-      const reply = await this._command(hex(bytes) + (count && this.useCount ? count : ''), FRAME_TIMEOUT);
+      const limit = count && this.useCount ? count : '';
+      const reply = await this._command(direct
+        ? `STPXH:${id.toString(16).toUpperCase()},D:${hex(bytes)}${limit && ',R:' + limit}`
+        : hex(bytes) + limit, FRAME_TIMEOUT);
       if (reply.includes('?')) {
+        if (direct) {
+          this.ahead = false;
+          return this._raw(id, bytes, count);
+        }
         if (count && this.useCount) {
           this.useCount = false;
           this.countRefused = true;
@@ -303,6 +347,7 @@
       if (!isRead(payload)) throw new Error('Diese App liest nur, der Befehl ist gesperrt.');
       for (let attempt = 0; ; attempt++) {
         try {
+          await this._refresh();
           await this._open(address);
           if (session && !this.channel.session) {
             await this._exchange([0x10, 0x89]);
@@ -342,11 +387,13 @@
         let problem = new ChannelError('Dieser Adapter kann das VW-Protokoll nicht.', 'adapter');
         let hung = false; // beim vorigen Weg hängen geblieben
         let everHung = false;
-        for (const [i, way] of WAYS.entries()) {
+        await this._refresh();
+        const ways = waysFor(this.elm);
+        for (const [i, way] of ways.entries()) {
           if (way.plain ? !everHung && !['adapter', 'bus'].includes(problem.kind) : !way.count && !hung) continue;
           hung = false;
           if (i) this.dirty = true;
-          onStep(i ? `Anderer Weg wird probiert, ${i + 1} von ${WAYS.length} …` : 'Steuergeräte werden angesprochen …');
+          onStep(i ? `Anderer Weg wird probiert, ${i + 1} von ${ways.length} …` : 'Steuergeräte werden angesprochen …');
           this.elm.note(`Weg ${i + 1}: ${way.name}`);
           try {
             if (!(await this._configure(way))) continue;
@@ -447,7 +494,12 @@
       });
     }
 
-    release() { return this._exclusive(() => this._close()); }
+    release() {
+      return this._exclusive(async () => {
+        await this._refresh();
+        await this._close();
+      });
+    }
   }
 
   // ---------- Motorsteuergerät über die K-Leitung ----------
@@ -531,6 +583,7 @@
       if (!isRead(payload)) throw new Error('Diese App liest nur, der Befehl ist gesperrt.');
       for (let attempt = 0; ; attempt++) {
         try {
+          await this._refresh();
           if (!this.channel) await this._connectLine(this.way);
           if (session && !this.channel.session) {
             await this._exchange([0x10, 0x89]);

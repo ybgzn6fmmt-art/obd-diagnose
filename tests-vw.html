@@ -431,6 +431,99 @@
     return same('Löschen', (await caught(line._request(0x01, [0x14, 0xff, 0x00]))).message, 'Diese App liest nur, der Befehl ist gesperrt.');
   });
 
+  // ---------- OBDLink CX: Adapter mit STN-Chip ----------
+
+  // Der Adapter darf nichts von sich aus auf den Bus senden und nichts auffüllen.
+  const cleanBus = ({ sim }) => same('Eigene Flusskontrolle, aufgefüllte Nachrichten, offene Kanäle', [sim.stats.flow, sim.stats.padded, sim.stats.unclosed], [0, 0, 0]);
+  const usedWay = ({ elm }, n) => same('Letzter Weg', (elm.logText().match(/# Weg \d/g) || []).pop(), '# Weg ' + n);
+
+  test('OBDLink CX: erkannt und alles gelesen, gleich auf dem ersten Weg', async (start) => {
+    const car = await start({ stn: true });
+    const n = await readAll(car);
+    return all(must('Chip nicht erkannt: ' + car.elm.chip, /^STN2310/.test(car.elm.chip || '')), complete(n), usedWay(car, 1), cleanBus(car),
+      same('Neustarts', car.sim.commands.filter((c) => c === 'ATZ').length, 0));
+  });
+  test('Anderer Adapter wird nicht für einen OBDLink gehalten', async (start) => same('Chip', (await start()).elm.chip, null));
+  for (const [name, refuse, way] of [
+    ['ältere Firmware ohne STPX', /^STPX/, 1], ['neue Filterbefehle', /^STFAP/, 1], ['alte Filterbefehle', /^STFPA/, 1], ['ohne Antwortzähler bei STPX', /^STPX.*R:/, 1],
+    ['ohne CF und CM', /^ATC[FM][0-9A-F]{3}$/, 1], ['ohne CFC', /^ATCFC/, 1], ['ohne ATV1', /^ATV1/, 1], ['ohne ATD', /^ATD$/, 1],
+    ['ohne STP31', /^STP31/, 2], ['ohne STP31 und Protokoll B', /^(STP31|ATPB|ATSPB)/, 3],
+  ]) {
+    test(`OBDLink CX, ${name}: alles gelesen`, async (start) => {
+      const car = await start({ stn: true, refuse });
+      return all(complete(await readAll(car)), usedWay(car, way), refuse.test('ATCFC0') ? '' : cleanBus(car));
+    });
+  }
+  for (const latency of [5, 15, 25, 35, 40, 45, 47]) {
+    test(`OBDLink CX, Bluetooth mit ${latency} ms je Richtung: alles gelesen`, async (start) => {
+      const car = await start({ stn: true, latency });
+      return all(complete(await readAll(car)), usedWay(car, 1), cleanBus(car));
+    });
+  }
+  test('OBDLink CX: Störungen auf dem Bus, nie falsche Daten', async (start) => {
+    const sum = { right: 0, wrong: 0, lost: 0, starts: 0 };
+    for (let seed = 1; seed <= 8; seed++) {
+      const car = await start({ stn: true, drop: 0.02, seed });
+      const n = await readAll(car).catch(() => null);
+      if (n) { sum.starts++; sum.right += n.right; sum.wrong += n.wrong; sum.lost += n.lost || 0; }
+    }
+    return must(text(sum), !sum.wrong && sum.starts >= 7 && sum.right / (sum.right + sum.lost) > 0.9);
+  });
+  test('OBDLink CX schläft nach langer Pause ein: Steuergeräte danach wieder lesbar', async (start) => {
+    const car = await start({ stn: true });
+    await readAll(car);
+    car.sim.virtualNow += 11 * 60000;
+    const res = await car.bus.readModule(AIRBAG);
+    return all(same('Eingeschlafen', car.sim.stats.naps, 1), must('Danach: ' + (res.error || 'falsch'), judge(car.sim, AIRBAG, res) === 'right'), cleanBus(car));
+  });
+  test('OBDLink CX schläft bei offenen Messwerten ein: nichts Falsches gesendet, danach weiter', async (start) => {
+    const car = await start({ stn: true });
+    const ids = async () => (await car.bus.readBlock(ENGINE, 1)).map((f) => f.id);
+    await car.bus.start();
+    await ids();
+    car.sim.virtualNow += 11 * 60000;
+    const before = car.sim.frames.length;
+    await car.bus.release();
+    const sent = car.sim.frames.slice(before).filter((f) => f.includes('->'));
+    return all(same('Eingeschlafen', car.sim.stats.naps, 1), same('Beim Aufwachen gesendet', sent, []), same('Danach', await ids(), [1, 39, 30, 26]));
+  });
+  test('OBDLink CX: kurze Pause weckt nicht unnötig', async (start) => {
+    const car = await start({ stn: true });
+    await car.bus.start();
+    car.sim.virtualNow += 5 * 60000;
+    const res = await car.bus.readModule(CLUSTER);
+    return all(same('Geweckt', car.elm.naps, 0), must('Nicht lesbar', judge(car.sim, CLUSTER, res) === 'right'));
+  });
+  test('OBDLink CX: Motor über die K-Leitung, auch nach langer Pause', async (start) => {
+    const car = await start({ stn: true });
+    const line = new VW.EngineLine(car.elm, car.sim.clock);
+    await line.start();
+    const first = await engineLine(car, line);
+    car.sim.virtualNow += 11 * 60000;
+    return all(first, await engineLine(car, line), same('Eingeschlafen', car.sim.stats.naps, 1));
+  });
+  test('OBDLink CX: Standard-OBD2 nach langer Pause', async (start) => {
+    const car = await start({ stn: true });
+    await car.elm.connectObd();
+    const first = await engineReadable(car, '4');
+    car.sim.virtualNow += 11 * 60000;
+    return all(first, await engineReadable(car, '4'), same('Eingeschlafen', car.sim.stats.naps, 1));
+  });
+  for (const [name, options, protocol] of [['K-Leitung', {}, '4'], ['CAN', { kline: 'none', obdCan: true }, '6']]) {
+    test(`OBDLink CX: vom VW-Protokoll auf Standard-OBD2 und zurück (${name})`, async (start) => {
+      const car = await start({ stn: true, ...options });
+      await car.bus.start();
+      await car.bus.readBlock(ENGINE, 1);
+      await car.elm.diagnose(() => {});
+      return all(await engineReadable(car, protocol), complete(await readAll(car)));
+    });
+  }
+  test('OBDLink CX: Zündung aus und kein VW richtig erkannt', async (start) => {
+    const off = await start({ stn: true, ignition: false });
+    const other = await start({ stn: true, vw: false });
+    return all(isKind(await caught(off.bus.start()), 'bus'), isKind(await caught(other.bus.start()), 'silent'));
+  });
+
   const sims = [];
   const results = [];
   const runOne = async (i) => {
