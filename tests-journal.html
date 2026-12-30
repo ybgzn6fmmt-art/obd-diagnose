@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="de">
+<meta charset="utf-8">
+<title>OBD Diagnose: Tests für das Protokoll</title>
+<pre id="out"></pre>
+<script src="journal.js"></script>
+<script src="obd.js"></script>
+<script src="codes.js"></script>
+<script src="vwdata.js"></script>
+<script src="vwtargets.js"></script>
+<script src="vw.js"></script>
+<script src="vwsim.js"></script>
+<script>
+(async () => {
+  const { create, LINES, HEAD, TAIL, SECTIONS } = JOURNAL;
+  const lines = []; let failed = 0;
+  const eq = (name, got, want) => {
+    const ok = JSON.stringify(got) === JSON.stringify(want);
+    if (!ok) failed++;
+    lines.push((ok ? 'ok      ' : 'FEHLER  ') + name + (ok ? '' : `: ${JSON.stringify(got)} statt ${JSON.stringify(want)}`));
+  };
+
+  // Speicher wie localStorage, mit Grenze in Zeichen
+  const fake = (limit = Infinity) => {
+    const map = new Map();
+    const size = () => [...map].reduce((n, [k, v]) => n + k.length + v.length, 0);
+    return {
+      map,
+      get length() { return map.size; },
+      key: (i) => [...map.keys()][i],
+      getItem: (k) => (map.has(k) ? map.get(k) : null),
+      removeItem: (k) => { map.delete(k); },
+      setItem: (k, v) => {
+        const before = map.get(k);
+        map.set(k, v);
+        if (size() <= limit) return;
+        if (before === undefined) map.delete(k); else map.set(k, before);
+        throw new Error('QuotaExceededError');
+      },
+    };
+  };
+  let time = new Date(2026, 11, 31, 10, 0, 0).getTime();
+  const open = (storage) => {
+    const jobs = [];
+    const j = create(storage, { now: () => (time += 1), later: (fn) => jobs.push(fn) });
+    return Object.assign(j, { tick: () => jobs.splice(0).forEach((fn) => fn()), jobs });
+  };
+  const has = (text, ...parts) => parts.map((p) => text.includes(p));
+
+  {
+    const s = fake();
+    const a = open(s);
+    a.add('Seite geöffnet');
+    a.tick();
+    eq('Vor der ersten Verbindung wird nichts gespeichert', [s.map.size, a.has()], [0, false]);
+    a.begin('Verbinden');
+    a.add('> ATI');
+    a.add('mehrere\nZeilen');
+    a.tick();
+    eq('Speichert gesammelt, nicht bei jeder Zeile', a.jobs.length, 0);
+    const again = open(s); // Seite neu geladen
+    eq('Nach dem Neuladen ist alles da', [again.has(), ...has(again.text(), 'Seite geöffnet', '===== Verbinden', '> ATI', ' mehrere', ' Zeilen')], [true, true, true, true, true, true]);
+    eq('Jede Zeile hat eine Uhrzeit mit Millisekunden', again.text().split('\n').filter((l) => l && !l.startsWith('#####')).every((l) => /^\d\d:\d\d:\d\d\.\d{3} /.test(l)), true);
+    again.begin('Zweite');
+    again.add('neu');
+    const text = again.text();
+    eq('Neueste Verbindung steht oben', text.indexOf('Zweite') < text.indexOf('===== Verbinden') && text.indexOf('Zweite') >= 0, true);
+    again.clear();
+    eq('Löschen räumt alles weg', [s.map.size, again.has(), again.text().includes('neu')], [0, false, false]);
+    again.add('danach');
+    again.begin('Dritte');
+    again.save();
+    eq('Nach dem Löschen geht es weiter', has(again.text(), 'danach', 'Dritte'), [true, true]);
+  }
+
+  {
+    const s = fake();
+    const j = open(s);
+    j.begin('Echt');
+    j.add('echte Zeile');
+    j.begin('DEMO', true);
+    j.add('erfunden');
+    j.tick();
+    j.save();
+    eq('Demo wird nie gespeichert', [...s.map.values()].some((v) => v.includes('erfunden')), false);
+    eq('Demo und echt bleiben getrennt', [...has(j.text(true), 'erfunden', 'echte Zeile'), ...has(j.text(false), 'erfunden', 'echte Zeile')], [true, false, false, true]);
+    j.begin('Wieder echt');
+    j.add('zurück');
+    eq('Nach der Demo geht es echt weiter', has(j.text(), 'zurück', 'echte Zeile', 'erfunden'), [true, true, false]);
+  }
+
+  {
+    const s = fake();
+    const j = open(s);
+    j.begin('Lang');
+    const total = LINES * (HEAD + TAIL + 30);
+    for (let i = 0; i < total; i++) j.add(`Zeile-${i}.`);
+    j.save();
+    const text = j.text();
+    eq('Langes Protokoll: Anfang und Ende bleiben, die Lücke wird genannt', [...has(text, 'Zeile-0.', `Zeile-${LINES * HEAD - 5}.`, `Zeile-${total - 1}.`, `Zeile-${LINES * (HEAD + 10)}.`), /\[\d+ Zeilen aus der Mitte fehlen/.test(text)], [true, true, true, false, true]);
+    eq('Langes Protokoll: Speicher bleibt begrenzt', s.map.size <= HEAD + TAIL + 1, true);
+    eq('Langes Protokoll: nach dem Neuladen gleich', open(s).text().endsWith(text), true); // davor steht nur der Abschnitt der neuen Sitzung
+    const gap = Number(/\[(\d+) Zeilen/.exec(text)[1]);
+    eq('Die Größe der Lücke stimmt', gap + text.split('\n').filter((l) => /Zeile-\d/.test(l)).length + 1, total + 1);
+  }
+
+  {
+    const s = fake();
+    for (let i = 0; i < SECTIONS + 4; i++) { const j = open(s); j.begin(`Fahrt-${i}.`); j.add('x'); j.save(); }
+    const text = open(s).text();
+    eq('Es bleiben die letzten Verbindungen', [text.match(/Fahrt-/g).length, ...has(text, 'Fahrt-3.', 'Fahrt-4.', `Fahrt-${SECTIONS + 3}.`)], [SECTIONS, false, true, true]);
+  }
+
+  {
+    const s = fake(20000);
+    const old = open(s);
+    old.begin('Alt');
+    for (let i = 0; i < 400; i++) old.add('alte Zeile mit etwas Text darin');
+    old.save();
+    const j = open(s);
+    j.begin('Neu');
+    for (let i = 0; i < 300; i++) j.add('neue Zeile mit etwas Text darin');
+    j.add('letzte Zeile');
+    j.save();
+    const text = open(s).text();
+    eq('Voller Speicher: die alte Verbindung weicht', has(text, 'letzte Zeile', 'alte Zeile'), [true, false]);
+  }
+
+  {
+    const j = open({ length: 0, key: () => null, getItem: () => null, removeItem() {}, setItem() { throw new Error('gesperrt'); } });
+    j.begin('Ohne Speicher');
+    j.add('Zeile');
+    j.save();
+    eq('Ohne Speicher bleibt es im Arbeitsspeicher', [j.has(), ...has(j.text(), 'Zeile')], [true, true]);
+  }
+
+  // ---------- Was der Adapter ins Protokoll schreibt ----------
+  {
+    const sim = new GolfSim({ stn: true, virtual: true });
+    const elm = new OBD.Elm(sim);
+    elm.timeScale = 0.03;
+    const got = [];
+    elm.onnote = (line) => got.push(line);
+    await elm.reset();
+    const bus = new VW.VwBus(elm, sim.clock);
+    await bus.start(() => {});
+    const engine = (await bus.modules(() => {}, () => false)).find((m) => m.number === 1);
+    eq('Jede Zeile kommt an', got.length === elm.log.length && got.some((l) => l.startsWith('> ')) && got.some((l) => l.startsWith('< ')), true);
+    let from = got.length;
+    for (let i = 0; i < 120; i++) await bus.readBlock(engine, 3);
+    const calm = got.length - from;
+    eq('Ruhige Messwerte: wenige Zeilen, Hinweis auf Stichproben', [calm < 120, got.slice(from).some((l) => /nur Stichproben/.test(l)), got.slice(from).some((l) => /Zeilen ohne Auffälligkeit ausgelassen/.test(l))], [true, true, true]);
+    for (let i = 0; i < 15; i++) await bus.readBlock(engine, 3);
+    from = got.length;
+    const real = sim.write;
+    sim.write = () => Promise.reject(new Error('Funkloch'));
+    let error = null;
+    try { await bus.readBlock(engine, 3); } catch (e) { error = e; }
+    sim.write = real;
+    const after = got.slice(from);
+    eq('Fehler: die Zeilen davor stehen vollständig da', [!!error, after.some((l) => l.includes('Funkloch')), after.findIndex((l) => l.includes('Funkloch')) >= 20], [true, true, true]);
+    elm.close('Schluss');
+    eq('Das Ende steht mit Grund da', got.some((l) => l === '# Ende: Schluss'), true);
+    eq('Keine Seriennummer abgefragt', got.some((l) => /STDIX|STSN/.test(l)), false);
+  }
+
+  document.getElementById('out').textContent = lines.join('\n') + `\n\n${failed ? failed + ' FEHLER' : `Alle ${lines.length} Tests bestanden`}`;
+})().catch((e) => { document.getElementById('out').textContent = 'ABBRUCH ' + e.stack; });
+</script>
+</html>

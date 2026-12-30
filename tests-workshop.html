@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="de">
+<meta charset="utf-8">
+<title>OBD Diagnose: Tests der Sperre und der Befehle</title>
+<pre id="out">Läuft …</pre>
+<script src="obd.js"></script>
+<script src="vw.js"></script>
+<script src="vwsim.js"></script>
+<script src="coding.js"></script>
+<script src="workshop.js"></script>
+<script>
+(async () => {
+  const { Elm } = OBD;
+  const { VwBus } = VW;
+  const { WorkBus, WORK_ENABLED, NEVER, RULES, SHAPES, parseTest, parseChannel } = WORKSHOP;
+  const lines = []; let failed = 0;
+  const show = () => { document.getElementById('out').textContent = lines.join('\n'); };
+  const check = (name, ok, detail) => { if (!ok) failed++; lines.push((ok ? 'ok      ' : 'FEHLER  ') + name + (ok || detail == null ? '' : ': ' + detail)); show(); };
+  const eq = (name, got, want) => check(name, JSON.stringify(got) === JSON.stringify(want), `${JSON.stringify(got)} statt ${JSON.stringify(want)}`);
+  const caught = (p) => p.then((r) => ({ message: 'kein Fehler', result: r }), (e) => e);
+
+  const ENGINE = { number: 0x01, address: 0x01 };
+  const CLIMATE = { number: 0x08, address: 0x08 };
+  const POWER = { number: 0x09, address: 0x20 };
+  const DASH = { number: 0x17, address: 0x07 };
+  const DOOR = { number: 0x42, address: 0x22 };
+  const BRAKES = { number: 0x03, address: 0x03 };
+  const AIRBAG = { number: 0x15, address: 0x05 };
+
+  const open = async (options = {}) => {
+    const { volts = 12.6, ...rest } = options;
+    const sim = new GolfSim({ virtual: true, stn: true, workshop: true, running: false, ...rest });
+    const at = sim._at.bind(sim);
+    sim._at = (c) => (c === 'RV' ? [volts === null ? '?' : volts + 'V', 5] : at(c));
+    const elm = new Elm(sim);
+    elm.timeScale = 0.03;
+    await elm.reset();
+    const bus = new VwBus(elm, sim.clock);
+    await bus.start();
+    return { sim, elm, bus, work: new WorkBus(bus), unit: (m) => sim.modules.find((x) => x.number === m.number) };
+  };
+  // Tippt bei jedem neuen Stand sofort auf „Weiter“, höchstens so oft wie angegeben, danach auf „Stopp“.
+  const tapper = (most = 99) => {
+    const control = { next: false, stop: false };
+    const seen = [];
+    return { control, seen, onState: (s) => { seen.push([s.code, !!s.value]); if (s.steps < most) control.next = true; else control.stop = true; } };
+  };
+  const changing = (sim) => sim.requests.filter((r) => /^(14|27|2[CEF]|3[0-9BD])/.test(r.request));
+
+  try {
+    // ---------- Sperre ----------
+
+    eq('Am Auto gesperrt', WORK_ENABLED, false);
+    const offered = [...RULES.clear, ...RULES.test, ...[RULES.basic, RULES.channels, RULES.adapt].flatMap((r) => Object.keys(r).map(Number))];
+    eq('Bremsen, Airbag, Wegfahrsperre und Lenkung in keiner Liste', [NEVER, offered.filter((n) => NEVER.includes(n))], [[0x03, 0x15, 0x25, 0x44], []]);
+
+    // Ein Adapter, der kein Simulator ist: reicht alles an den Simulator weiter, wie das echte Auto.
+    let car = await open();
+    const real = { write: (x) => car.sim.write(x), close: () => car.sim.close(), set ondata(f) { car.sim.ondata = f; }, set onclose(f) { car.sim.onclose = f; } };
+    const elm = new Elm(real);
+    elm.timeScale = 0.03;
+    await elm.reset();
+    const bus = new VwBus(elm, car.sim.clock);
+    await bus.start();
+    const locked = new WorkBus(bus);
+    const from = car.sim.requests.length;
+    const tries = [locked.clearCodes(ENGINE), locked.test(ENGINE, tapper()), locked.basic(ENGINE, 35, { control: {} }), locked.readChannel(DASH, 2), locked.writeChannel(DASH, 2, 0)];
+    const answers = await Promise.all(tries.map(caught));
+    check('Echter Adapter: alles abgelehnt', answers.every((e) => /gesperrt/.test(e.message)), JSON.stringify(answers.map((e) => e.message)));
+    eq('Echter Adapter: keine einzige Anfrage ans Auto', [car.sim.requests.length - from, car.sim.work, car.sim.adapted], [0, [], []]);
+    check('Auch der innerste Weg ist gesperrt', /gesperrt/.test((await caught(locked._ask([0x14, 0xff, 0x00]))).message));
+    locked.demoEngine('idle');
+    eq('Motor der Demo lässt sich über einen echten Adapter nicht schalten', car.sim.opt.running, false);
+
+    car = await open();
+    const foreign = ['1085', '2703', '2E0102', '300102', '31B80104', '31B8010A', '32B90102', '31BB0102', '31B901030102FF', '3B9A00', '14FF01', '11', '31B8010203'];
+    const passed = [];
+    for (const f of foreign) if (!/gesperrt/.test((await caught(car.work._ask(f.match(/../g).map((b) => parseInt(b, 16))))).message)) passed.push(f);
+    eq('Andere Befehle werden nie gesendet', [passed, car.sim.requests.filter((r) => foreign.includes(r.request.replace(/ /g, '')))], [[], []]);
+    const denied = await Promise.all([BRAKES, AIRBAG, { number: 0x25, address: 0x0a }, { number: 0x44, address: 0x09 }, { number: null, address: 0x20 }].flatMap((m) => [car.work.clearCodes(m), car.work.test(m, tapper()), car.work.basic(m, 1, { control: {} }), car.work.writeChannel(m, 2, 0)]).map(caught));
+    check('Bremsen, Airbag, Wegfahrsperre, Lenkung und Unbekanntes: abgelehnt', denied.every((e) => /bietet die App/.test(e.message)));
+    const own = new WorkBus(car.bus, { ...RULES, test: [0x03], clear: [0x15] });
+    eq('Auch mit falscher Liste nicht', [(await caught(own.test(BRAKES, tapper()))).message, (await caught(own.clearCodes(AIRBAG))).message].map((m) => /bietet die App/.test(m)), [true, true]);
+    check('Nicht erlaubte Gruppe, Kanal und Wert', (await Promise.all([car.work.basic(ENGINE, 11, { control: {} }), car.work.readChannel(DASH, 9), car.work.writeChannel(DASH, 40, 0), car.work.writeChannel(DASH, 2, 1)].map(caught))).every((e) => /bietet die App/.test(e.message)));
+    eq('Dabei nichts gesendet', changing(car.sim), []);
+    check('Nur Motor erreichbar', /Adapter/.test((await caught(new WorkBus(Object.assign(Object.create(car.bus), { engineOnly: true })).test(ENGINE, tapper()))).message));
+
+    // ---------- Prüfungen vor dem Start ----------
+
+    for (const [name, options, want] of [
+      ['Motor läuft', { running: true }, /Motor läuft/], ['Batterie schwach', { volts: 11.2 }, /11,2 V zu schwach/], ['Spannung unbekannt', { volts: null }, /Spannung/],
+    ]) {
+      car = await open(options);
+      const errors = await Promise.all([car.work.clearCodes(ENGINE), car.work.test(ENGINE, tapper()), car.work.basic(ENGINE, 35, { control: {} }), car.work.writeChannel(DASH, 2, 0)].map(caught));
+      eq(`${name}: nichts gestartet`, [errors.every((e) => want.test(e.message)), changing(car.sim)], [true, []]);
+    }
+
+    // ---------- Stellgliedtest ----------
+
+    eq('Sätze lesen', [parseTest([3, 3, 8, 0x8c, 255]), parseTest([2, 0x21, 0x64, 0x64]), parseTest([0x81]), parseTest([])], [{ code: 2188 }, { value: { id: 33, a: 100, b: 100 } }, null, null]);
+    for (const testSteps of [2, 1]) {
+      car = await open({ testSteps });
+      const tap = tapper();
+      const done = await car.work.test(ENGINE, tap);
+      eq(`Stellgliedtest bis zum Ende, ${testSteps} Schritte je Bauteil`, [done.reason, done.parts, done.clean, car.sim.busy], ['end', [1265, 1262, 0x3103, 1266], true, []]);
+    }
+    car = await open();
+    let tap = tapper();
+    eq('Rückmeldung als Messwert', [(await car.work.test(DOOR, tap)).parts, tap.seen.some(([code, value]) => code === 2188 && value), tap.seen.some(([code, value]) => code === 1482 && value)], [[2188, 1482], true, false]);
+    tap = tapper(3);
+    eq('Stopp mittendrin', [(await car.work.test(CLIMATE, tap)).reason, car.sim.busy, car.sim.work.slice(-1)[0].did], ['stop', [], 'beendet']);
+    const before = car.sim.work.length;
+    eq('Stopp schon vor dem Start: nichts gestartet', [(await car.work.test(CLIMATE, { control: { stop: true } })).reason, car.sim.work.length], ['stop', before]);
+    const idle = await car.work.test(POWER, { control: {} });
+    const ran = car.sim.work.slice(-1)[0];
+    eq('Niemand tippt: endet von selbst nach 30 Sekunden', [idle.reason, idle.clean, car.sim.busy, ran.ms > 29000 && ran.ms < 34000], ['time', true, [], true]);
+    eq('Kanal bleibt dabei offen', car.sim.stats.idleClosed, 0);
+
+    car = await open({ testOnce: true });
+    await car.work.test(DASH, tapper());
+    const again = await caught(car.work.test(DASH, tapper()));
+    eq('Zweiter Durchlauf abgelehnt: erklärt, nichts läuft', [/Zündung aus/.test(again.message), again.clean, again.code, car.sim.busy], [true, true, 0x22, []]);
+
+    // Fehler mittendrin: Der Test muss trotzdem beendet werden.
+    car = await open();
+    let n = 0;
+    const broken = await caught(car.work.test(ENGINE, { control: {}, onState: () => { if (++n === 3) throw new Error('Anzeige kaputt'); } }));
+    eq('Fehler in der Oberfläche: Test wird beendet', [broken.message, broken.clean, car.sim.busy], ['Anzeige kaputt', true, []]);
+    car = await open();
+    n = 0;
+    const lostChannel = await caught(car.work.test(ENGINE, { control: {}, onState: () => { if (++n === 3) car.unit(ENGINE)._close(true); } }));
+    eq('Steuergerät schließt den Kanal: neu verbunden, geht weiter und wird beendet', [lostChannel.result.reason, lostChannel.result.clean, car.sim.busy], ['time', true, []]);
+    car = await open();
+    n = 0;
+    const gone = await caught(car.work.test(ENGINE, { control: {}, onState: () => { if (++n === 3) car.sim.unplug(); } }));
+    eq('Adapter weg: Es wird gesagt, dass noch etwas laufen kann', [gone.state, gone.clean, /Verbindung/.test(gone.message)], ['unknown', false, true]);
+
+    // ---------- Grundeinstellung ----------
+
+    car = await open();
+    let last = null;
+    let basic = await car.work.basic(ENGINE, 35, { control: {}, onState: (s) => { last = s; } });
+    const pump = car.sim.work.slice(-1)[0];
+    eq('Kraftstoffpumpe: läuft 30 Sekunden und endet', [basic.reason, basic.clean, basic.fields.length, last.left, pump.ms > 29000 && pump.ms < 34000, car.sim.busy], ['time', true, 4, 0, true, []]);
+    basic = await car.work.basic(CLIMATE, 1, { control: { get stop() { return car.sim.work.length > 2 && ++n > 8; } } });
+    eq('Grundeinstellung abbrechen', [basic.reason, basic.clean, car.sim.busy], ['stop', true, []]);
+
+    // ---------- Anpassung ----------
+
+    eq('Kanalsatz lesen', [parseChannel([0x81]), parseChannel([0x82, 3, 2, 0xbe, 4]), parseChannel([5, 3, 2, 0xbf]), parseChannel([0x82, 4, 1, 2, 3])].map((c) => [c.ready, c.saved, c.value]), [[false, false, null], [true, false, 702], [true, true, 703], [false, false, null]]);
+    car = await open();
+    eq('Kanal lesen verändert nichts', [(await car.work.readChannel(DASH, 40)).value, car.sim.adapted, car.sim.busy], [118, [], []]);
+    let saved = await car.work.writeChannel(DASH, 2, 0);
+    eq('Service zurückstellen: gespeichert und nachgelesen', [saved, car.sim.adapted, car.unit(DASH).channels[2], car.sim.busy], [{ changed: true, before: 1, after: 0, clean: true }, [{ module: 0x17, channel: 2, value: 0 }], 0, []]);
+    saved = await car.work.writeChannel(DASH, 2, 0);
+    eq('Steht schon richtig: nichts gespeichert', [saved.changed, car.sim.adapted.length], [false, 1]);
+    eq('Andere Kanäle unverändert', car.unit(DASH).channels[40], 118);
+
+    // ---------- Fehlercodes löschen ----------
+
+    car = await open();
+    const cleared = await car.work.clearCodes(ENGINE);
+    eq('Löschen: vorher, nachher, nur dieses Steuergerät', [cleared.before.length, cleared.after.map((c) => c.code), car.unit(CLIMATE).dtcs.length, car.sim.work], [2, [0x0401], 2, [{ module: 1, did: 'gelöscht' }]]);
+    const emptyBefore = car.sim.work.length;
+    const none = await car.work.clearCodes({ number: 0x46, address: 0x21 });
+    eq('Kein Fehler gespeichert: kein Löschbefehl', [none.before, car.sim.work.length], [[], emptyBefore]);
+
+    // Erst verändert, dann eine Ablehnung: Das darf nie „nichts verändert“ heißen.
+    const deny = (c, m, when, code = 0x21) => { const u = c.unit(m); const a = u._answer.bind(u); u._answer = (q) => (when(q) ? [0x7f, q[0], code] : a(q)); };
+    car = await open();
+    deny(car, ENGINE, (q) => q[0] === 0x18 && car.sim.work.length > 0);
+    let after = await caught(car.work.clearCodes(ENGINE));
+    eq('Gelöscht, Nachlesen abgelehnt: unklar statt nichts', [car.sim.work.length, after.state, /Löschen ist bestätigt/.test(after.message), after.clean], [1, 'unknown', true, true]);
+    car = await open();
+    deny(car, DASH, (q) => q[0] === 0x31 && q[1] === 0xba && car.sim.adapted.length > 0, 0x22);
+    after = await caught(car.work.writeChannel(DASH, 2, 0));
+    eq('Gespeichert, Nachfrage abgelehnt: unklar statt nichts', [car.sim.adapted.length, after.state, /Unklar/.test(after.message), car.sim.busy], [1, 'unknown', true, []]);
+    car = await open();
+    deny(car, ENGINE, (q) => q[0] === 0x18 && q[1] === 0x02, 0x12);
+    { const u = car.unit(ENGINE); const a = u._answer.bind(u); u._answer = (q) => (q[0] === 0x18 && q[1] === 0 ? [0x58, 0] : a(q)); }
+    eq('Codes nur über 18 00 lesbar: geht auch', (await caught(car.work.clearCodes(ENGINE))).result, { before: [], after: [] });
+
+    // Merker für das Neuladen, nur bei einem Adapter, der kein Simulator ist. Hier von Hand vorgetäuscht.
+    localStorage.removeItem('obd-vorgang-offen');
+    const asReal = (c) => Object.defineProperties(new WorkBus(c.bus), { _simulated: { value: false }, allowed: { value: true } });
+    car = await open();
+    const marks = [];
+    const tapped = tapper(2);
+    await asReal(car).test(ENGINE, { ...tapped, onState: (s) => { marks.push(WORKSHOP.leftover()); tapped.onState(s); } });
+    eq('Merker: gesetzt, solange etwas läuft, danach weg', [marks.every(Boolean) && marks.length > 1, WORKSHOP.leftover()], [true, false]);
+    car = await open();
+    n = 0;
+    await caught(asReal(car).test(ENGINE, { control: {}, onState: () => { if (++n === 2) car.sim.unplug(); } }));
+    eq('Merker bleibt, wenn unklar ist, ob noch etwas läuft', WORKSHOP.leftover(), true);
+    WORKSHOP.setLeftover(false);
+    car = await open();
+    await car.work.test(ENGINE, tapper(1));
+    eq('Demo setzt keinen Merker', WORKSHOP.leftover(), false);
+
+    // ---------- Schlechte Verbindung ----------
+
+    let left = 0; let wrong = 0; let good = 0; const why = [];
+    for (let seed = 1; seed <= 50; seed++) {
+      if (seed === 26) {
+        check('3 % verloren: Abbrechen ist erlaubt, oft klappt es trotzdem', good >= 10, `${good} von 25`);
+        good = why.length = 0;
+      }
+      try { car = await open({ drop: seed > 25 ? 0.01 : 0.03, seed }); } catch (e) { continue; }
+      const t = await car.work.test(ENGINE, tapper()).catch((e) => e);
+      if (t.parts && t.reason === 'end' && JSON.stringify(t.parts) !== '[1265,1262,12547,1266]') wrong++;
+      if (t.clean !== false && car.sim.busy.length) left++;
+      const s = await car.work.writeChannel(DASH, 2, 0).catch((e) => e);
+      if (s.changed && car.unit(DASH).channels[2] !== 0) wrong++;
+      if (s.state === 'nothing' && s.changed === undefined && car.sim.adapted.length) wrong++;
+      if (s.clean !== false && car.sim.busy.length) left++;
+      if (t.reason === 'end' && s.changed) good++; else why.push(t.message || t.reason, s.message || 'ok');
+    }
+    eq('Verlorene Nachrichten: nie ein falsches Ergebnis, nie läuft unbemerkt etwas weiter', [wrong, left], [0, 0]);
+    check('1 % verloren: meistens klappt es', good >= 20, `${good} von 25: ${why.join('; ')}`);
+    eq('Bei allem nur bekannte Befehle', car.sim.forbidden, []);
+  } catch (e) {
+    check('Tests abgebrochen', false, e.stack || e.message);
+  }
+  lines.push('', failed ? `${failed} FEHLGESCHLAGEN` : 'Alle Tests bestanden');
+  show();
+})();
+</script>
+</html>

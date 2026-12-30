@@ -1,21 +1,22 @@
 (function () {
   'use strict';
   const { Elm, DemoTransport, connectBle, bleLog, errorText, PIDS } = window.OBD;
+  const { JOURNAL } = window;
   const $ = (id) => document.getElementById(id);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const STORE = 'obd-istwerte';
   const STORE_MODE = 'obd-fahrzeug';
-  const VIEWS = ['start', 'codes', 'live', 'car', 'modules', 'blocks', 'adapter'];
+  const VIEWS = ['start', 'codes', 'live', 'car', 'modules', 'blocks', 'extras', 'turbo', 'coding', 'service', 'actuators', 'adapter'];
   const ENGINE = 0x01;
   const GEARBOX = 0x02;
   const AIRBAG = 0x15;
-  const VERSION = 7;
+  const VERSION = 10;
 
   let elm = null;
   let connecting = null; // Adapter, mit dem gerade erst das Auto gesucht wird
   let held = null; // verbunden, aber der VW-Modus klappt nicht: die Karte mit der Ursache ist offen
   let aborted = false; // Suche vom Nutzer abgebrochen
-  let logSource = null; // bleibt nach dem Trennen erhalten, damit das Protokoll kopierbar ist
+
   let demo = false;
   let mode = 'vw';
 
@@ -32,6 +33,7 @@
 
   // card: { title, text, steps, engine: Motor lesbar, log: Protokoll anbieten, calm: noch kein Fehler }
   function showError(card) {
+    if (card) JOURNAL.add(`Meldung: ${[card.title, card.text, ...(card.steps || [])].filter(Boolean).join(' / ')}`);
     $('error').hidden = !card;
     const { title = '', text = '', steps = [], engine = false, log = false, calm = false } = card || {};
     $('error-title').textContent = title;
@@ -42,6 +44,7 @@
     $('error-steps').hidden = !steps.length;
     $('engine-box').hidden = !engine;
     $('faillog').hidden = !log;
+    logBox();
     if (card && !calm) $('error').scrollIntoView({ block: 'nearest' });
   }
 
@@ -50,23 +53,35 @@
     let state = 'unbekannt';
     try { state = (await navigator.bluetooth.getAvailability()) ? 'bereit' : 'aus oder nicht erlaubt'; } catch (e) { /* bleibt unbekannt */ }
     $('diag').textContent = `Bluetooth: ${state}. Browser: ${navigator.userAgent}`;
+    JOURNAL.add(`Hilfe zur leeren Liste gezeigt, Bluetooth: ${state}`);
   }
 
+  let view = 'start';
+
   function show(name) {
+    if (!['start', 'extras'].includes(view)) JOURNAL.add(`Zuletzt zu sehen: ${screenText()}`);
+    view = name;
+    JOURNAL.add(`Ansicht: ${name}`);
     for (const v of VIEWS) $('view-' + v).hidden = v !== name;
-    $('tabs').hidden = $('disconnect').hidden = name === 'start';
+    $('trouble').hidden = !elm || name === 'start';
+    $('mark-box').hidden = true;
+    $('tabs').hidden = !elm || name === 'start'; // die Extras lassen sich auch ohne Auto ansehen
+    $('disconnect').hidden = !(connecting || elm || held);
     for (const b of $('tabs').children) {
-      b.hidden = b.dataset.mode !== mode;
-      if (b.dataset.view === name) b.setAttribute('aria-current', 'page');
+      b.hidden = b.dataset.mode !== mode || (b.dataset.view === 'extras' && !extras.areas.length);
+      if (b.dataset.view === (extras.find(name) ? 'extras' : name)) b.setAttribute('aria-current', 'page');
       else b.removeAttribute('aria-current');
     }
     window.scrollTo(0, 0);
+    extras.leave();
     pollRun++;
     blockRun++;
     if (name === 'start') $('last-report').hidden = !results.length;
     if (name === 'live') poll(pollRun);
     if (name === 'car') loadCar();
     if (name === 'blocks') startBlocks();
+    if (name === 'extras') $('extras-back').hidden = !!elm;
+    if (extras.find(name)) extras.find(name).ui.draw();
     if (name === 'adapter') loadAdapter();
   }
 
@@ -87,21 +102,80 @@
     }
   }
 
-  function logText() {
-    let text = '';
-    try { text = logSource ? logSource.logText() : ''; } catch (e) { text = errorText(e); }
-    if (!demo) text = [...bleLog, text].filter(Boolean).join('\n');
-    return `OBD Diagnose, Version ${VERSION}${demo ? ', Demo mit erfundenen Werten' : ''}\n${text || 'Noch nichts aufgezeichnet.'}`;
+  // ---------- Protokoll ----------
+
+  const canShare = (() => {
+    try { return !!navigator.canShare && navigator.canShare({ files: [new File(['x'], 'x.txt', { type: 'text/plain' })] }); } catch (e) { return false; }
+  })();
+
+  // Was gerade auf dem Bildschirm steht, in einer Zeile
+  function screenText() {
+    const box = $('view-' + view);
+    let text = box.innerText || '';
+    // Von Auswahllisten nur den gewählten Eintrag
+    for (const s of box.querySelectorAll('select')) if (s.innerText) text = text.replace(s.innerText, () => (s.selectedOptions[0] ? `[${s.selectedOptions[0].textContent}]` : ''));
+    return text.replace(/\s*\n\s*/g, ' | ').trim().slice(0, 4000);
   }
+
+  // Was der Browser kann. Steht vor jeder Verbindung.
+  function environment() {
+    const has = (x) => (x ? 'ja' : 'nein');
+    return [
+      `OBD Diagnose, Version ${VERSION}, ${new Date().toLocaleString('de-DE')}`,
+      `Browser: ${navigator.userAgent}`,
+      `Bildschirm ${window.innerWidth} x ${window.innerHeight}, Bluetooth ${has(navigator.bluetooth)}, Bildschirmsperre ${has(navigator.wakeLock)}, Teilen ${has(canShare)}, online ${has(navigator.onLine)}`,
+    ].join('\n');
+  }
+
+  function trouble(where, e) {
+    const extra = ['name', 'kind', 'code', 'state', 'hung', 'hang', 'clean'].filter((k) => e && e[k] !== undefined).map((k) => `${k}=${e[k]}`).join(', ');
+    const stack = e && e.stack ? String(e.stack).split('\n').slice(0, 6).map((l) => l.trim()).join(' < ') : '';
+    JOURNAL.add(`FEHLER bei ${where}: ${errorText(e)}${extra ? ` (${extra})` : ''}${stack ? ` [${stack}]` : ''}`);
+  }
+
+  // Zurückgehaltene Zeilen gehören mit hinein, bevor das Protokoll gelesen oder die Seite verlassen wird.
+  function flushLog() {
+    const car = connecting || elm || held;
+    if (car) car.unsettled();
+    JOURNAL.save();
+  }
+
+  // Der Kasten auf der Startseite meint immer die echten Verbindungen, auch wenn zuletzt die Demo lief.
+  function logText(button) {
+    const invented = demo && !button.closest('#old-log');
+    flushLog();
+    const parts = [environment(), `Zustand: ${$('state').textContent}, Ansicht: ${view}${invented ? ', DEMO mit erfundenen Werten' : ''}`];
+    if (results.length && scanInfo && scanInfo.demo === invented) parts.push('', report());
+    parts.push('', JOURNAL.text(invented));
+    return parts.join('\n');
+  }
+
+  function shareLog(button) {
+    const d = new Date();
+    const two = (n) => String(n).padStart(2, '0');
+    const name = `obd-protokoll-${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}-${two(d.getHours())}${two(d.getMinutes())}.txt`;
+    const text = logText(button);
+    navigator.share({ files: [new File([text], name, { type: 'text/plain' })] }).catch((e) => {
+      if (e && e.name === 'AbortError') return; // selbst geschlossen
+      trouble('Teilen', e);
+      copyText(text, button);
+    });
+  }
+
+  // Auf der Startseite steht das gespeicherte Protokoll bereit, auch nach dem Neuladen.
+  function logBox() { $('old-log').hidden = !JOURNAL.has() || !$('faillog').hidden; }
 
   // ---------- Verbinden ----------
 
-  const setState = (text) => { $('state').textContent = text; };
+  const setState = (text) => {
+    if ($('state').textContent !== text) JOURNAL.add(`Status: ${text}`);
+    $('state').textContent = text;
+  };
 
   function buttons(working) {
     $('connect').disabled = working || !navigator.bluetooth;
     $('connect').textContent = held ? 'Erneut versuchen' : 'Verbinden';
-    $('demo').disabled = $('mode').disabled = $('engine-only').disabled = working;
+    $('demo').disabled = $('mode').disabled = $('engine-only').disabled = $('open-extras').disabled = working;
     $('disconnect').textContent = working ? 'Abbrechen' : 'Trennen';
     $('disconnect').hidden = !(connecting || elm || held);
     stayAwake(working || !!elm || !!held);
@@ -117,7 +191,12 @@
       awake = null;
       return;
     }
-    awake = (async () => navigator.wakeLock.request('screen'))().catch(() => {
+    awake = (async () => {
+      const lock = await navigator.wakeLock.request('screen');
+      JOURNAL.add('Bildschirm bleibt an');
+      return lock;
+    })().catch((e) => {
+      JOURNAL.add(`Bildschirm lässt sich nicht anhalten: ${errorText(e)}`);
       // Eigene Funktion von Bluefy als Ersatz. Was false bedeutet, ist nicht beschrieben, laut den meisten Projekten: anlassen.
       try { navigator.bluetooth.setScreenDimEnabled(false); } catch (e) { /* dann geht der Bildschirm wie gewohnt aus */ }
       return null;
@@ -126,6 +205,8 @@
 
   // Im Hintergrund erlischt die Sperre von selbst.
   document.addEventListener('visibilitychange', () => {
+    JOURNAL.add(document.hidden ? 'App im Hintergrund' : 'App wieder vorn');
+    if (document.hidden) flushLog();
     if (document.hidden || !awake) return;
     stayAwake(false);
     stayAwake(true);
@@ -135,7 +216,7 @@
   function begin(car) {
     held = null;
     car.onclose = null;
-    connecting = logSource = car;
+    connecting = car;
     aborted = false;
     buttons(true);
     window.scrollTo(0, 0);
@@ -166,6 +247,10 @@
     if (held && demo !== isDemo) held.close();
     let car = held;
     mode = $('mode').querySelector('input:checked').value;
+    readOnly = false;
+    if (car) JOURNAL.add('===== Erneuter Versuch');
+    else JOURNAL.begin(`${isDemo ? 'DEMO' : 'Verbinden'}, Modus ${mode}`, isDemo);
+    JOURNAL.add(environment());
     showError(null);
     $('help').hidden = true;
     buttons(true);
@@ -173,10 +258,10 @@
     const helpTimer = isDemo || car ? 0 : setTimeout(showHelp, 8000);
     try {
       if (!car) {
-        logSource = null; // scheitert schon das Verbinden, gehört das alte Protokoll nicht dazu
         demo = isDemo;
         // Ab der Auswahl passt die Hilfe zur leeren Liste nicht mehr, das Koppeln darf dauern.
         car = new Elm(await getTransport(() => { clearTimeout(helpTimer); $('help').hidden = true; }));
+        car.onnote = JOURNAL.add;
       }
       begin(car);
       setState('Adapter wird vorbereitet …');
@@ -201,6 +286,7 @@
       await newBus.start(setState);
     } catch (e) {
       if (car.closed) throw e;
+      trouble('VW-Verbindung', e);
       await explain(car, e);
       return;
     }
@@ -236,6 +322,7 @@
     try {
       if (await enterLine(car)) return;
       mode = 'obd';
+      readOnly = true;
       await enterObd(car);
     } catch (e) {
       if (car.closed) failed(car, e);
@@ -269,6 +356,7 @@
 
   function failed(car, e) {
     const cancelled = car && aborted;
+    if (!cancelled) trouble('Verbinden', e);
     const gone = car && car.closed;
     connecting = elm = bus = null;
     if (car) car.close();
@@ -278,20 +366,31 @@
   }
 
   function lostConnection(reason) {
+    JOURNAL.add(`Verbindung beendet: ${reason}`);
     elm = null;
     bus = null;
     scan = null;
+    extras.stop();
     scanUi(false);
     setState('Nicht verbunden');
-    for (const d of document.querySelectorAll('dialog[open]')) d.close();
+    for (const d of document.querySelectorAll('dialog[open]:not([data-keep])')) d.close(); // die Warnung „Zündung aus“ bleibt
     show('start');
     showError({ text: reason, log: true });
     buttons(false);
   }
 
-  function disconnect() {
+  async function disconnect() {
     const car = connecting || elm || held;
     if (!car) return;
+    // Läuft im Auto noch etwas, etwa ein Stellgliedtest, muss die App es beenden, solange sie verbunden ist.
+    if (car === elm && bus && bus.working) {
+      extras.leave();
+      $('disconnect').disabled = true;
+      setState('Der laufende Vorgang wird beendet …');
+      await Promise.race([bus.working, sleep(30000)]); // meist unter einer Sekunde, Speichern dauert länger
+      $('disconnect').disabled = false;
+      if (car !== elm) return; // Verbindung ist inzwischen von selbst abgebrochen
+    }
     const keepCard = car === held; // Ursache und Protokoll bleiben lesbar
     aborted = !!connecting;
     connecting = null;
@@ -436,6 +535,7 @@
   let chosen = new Set();
   let history = {};
   let pollRun = 0;
+  let readOnly = false; // aus dem VW-Modus gekommen: Dort heißt es, dass nur gelesen wird. Dann gibt es auch kein Löschen.
 
   function codeList(title, codes, cls, emptyText) {
     const box = document.createDocumentFragment();
@@ -470,8 +570,9 @@
       out.append(codeList('Vorläufig', pending, 'pending', pending ? 'Keine vorläufigen Fehler.' : 'Dein Auto liefert diese Angabe nicht.'));
       if (permanent && permanent.length) out.append(codeList('Dauerhaft', permanent, '', ''));
       out.append(el('p', 'Ausgelesen werden die genormten, abgasrelevanten Fehler. ABS, Airbag und Komfortsysteme gehören nicht dazu.', 'hint'));
-      $('clear').hidden = !((stored && stored.length) || (pending && pending.length));
+      $('clear').hidden = readOnly || !((stored && stored.length) || (pending && pending.length));
     } catch (e) {
+      trouble('Fehlercodes lesen', e);
       out.replaceChildren(el('p', errorText(e), 'note bad'));
     } finally {
       $('reload').disabled = false;
@@ -481,17 +582,21 @@
   async function clearCodes() {
     $('ask').close();
     const car = elm;
-    if (!car) return;
+    if (!car || readOnly) return;
     $('clear').disabled = true;
     try {
       const rpm = available.find((p) => p.pid === 0x0c);
-      if (!demo && rpm && (await car.value(rpm)) > 0) {
-        await readCodes('Nicht gelöscht: Der Motor läuft. Schalte ihn aus, lass die Zündung an und versuche es erneut.');
+      const speed = demo ? 0 : rpm ? await car.value(rpm) : null;
+      if (speed !== 0) {
+        await readCodes(speed == null
+          ? 'Nicht gelöscht: Die Drehzahl lässt sich gerade nicht lesen. Ohne sie weiß die App nicht, ob der Motor aus ist.'
+          : 'Nicht gelöscht: Der Motor läuft. Schalte ihn aus, lass die Zündung an und versuche es erneut.');
         return;
       }
       const ok = await car.clearDtcs();
       await readCodes(ok ? 'Das Auto hat das Löschen bestätigt.' : 'Das Auto hat das Löschen nicht bestätigt.');
     } catch (e) {
+      trouble('Fehlercodes löschen', e);
       $('codes').prepend(el('p', errorText(e), 'note bad'));
     } finally {
       $('clear').disabled = false;
@@ -540,7 +645,16 @@
     if (tile) drawTile(tile, history[p.pid], text, 10 ** -p.digits);
   }
 
+  // Alle paar Sekunden steht im Protokoll auch, was die App aus den Rohdaten gemacht hat.
+  let shownAt = 0;
+  function logShown(name, box) {
+    if (Date.now() - shownAt < 5000) return;
+    shownAt = Date.now();
+    JOURNAL.add(`Angezeigt, ${name}: ${[...box.querySelectorAll('.tile')].map((t) => `${t.querySelector('.name').textContent} ${t.querySelector('.num').textContent}`).join(' | ')}`);
+  }
+
   async function poll(run) {
+    shownAt = 0;
     while (run === pollRun && elm) {
       const list = available.filter((p) => chosen.has(p.pid));
       if (!list.length || document.hidden) { await sleep(300); continue; }
@@ -552,10 +666,12 @@
           if (v != null) addPoint(history[p.pid] || (history[p.pid] = {}), v, format(p, v));
           draw(p, v == null ? '–' : format(p, v));
         } catch (e) {
+          trouble(p.name, e);
           draw(p, '–'); // einzelner Lesefehler, Verbindungsabbruch läuft über onclose
           await sleep(200);
         }
       }
+      logShown('Istwerte', $('tiles'));
     }
   }
 
@@ -581,6 +697,7 @@
         row('Verfügbare Istwerte in dieser App', String(available.length)),
       );
     } catch (e) {
+      trouble('Fahrzeugdaten', e);
       box.replaceChildren(row('Fehler', errorText(e)));
     }
   }
@@ -604,7 +721,9 @@
     if (!moduleList) {
       const found = await current.modules(onStep, stopped);
       if (current !== bus || !found) return [];
+      if (!found.length) return []; // nicht merken, sonst bliebe die Liste leer, bis man neu verbindet
       moduleList = found;
+      JOURNAL.add(`Gefunden: ${found.map((m) => `${moduleName(m)} (Bus ${hex2(m.address)})`).join(', ')}`);
     }
     return moduleList;
   }
@@ -627,6 +746,7 @@
     scanInfo = null;
     selection = { module: null, block: 1 };
     blockHistory = [];
+    extras.reset();
     $('modules').replaceChildren();
     $('scan').textContent = bus.engineOnly ? 'Motor auslesen' : 'Alle auslesen';
     $('scan-intro').textContent = bus.engineOnly
@@ -648,7 +768,11 @@
     if (!current || scan) return;
     const job = { stop: false };
     scan = job;
-    const step = (text) => { if (scan === job && !job.stop) $('scan-step').textContent = text; };
+    const step = (text) => {
+      if (scan !== job || job.stop) return;
+      if (!text.includes('%')) JOURNAL.add(`Auslesen: ${text}`);
+      $('scan-step').textContent = text;
+    };
     results = [];
     scanInfo = { date: new Date(), demo, total: 0, stopped: false };
     $('modules').replaceChildren();
@@ -667,14 +791,17 @@
           try {
             res = await current.readModule(list[i]);
           } catch (e) {
+            trouble(moduleName(list[i]), e);
             res = { part: '', component: '', codes: null, error: errorText(e) };
           }
+          JOURNAL.add(`Ergebnis ${moduleName(list[i])}, Bus ${hex2(list[i].address)}: ${partLine(list[i], res)}; ${res.codes ? `${res.codes.length} Fehler ${res.codes.map((c) => `${c.code}/${hex2(c.status)}`).join(' ')}` : 'nicht lesbar, ' + reason(res)}`);
           if (scan !== job) return; // Verbindung weg: der letzte Versuch zählt nicht als Ergebnis
           results.push({ module: list[i], res });
           $('modules').append(moduleCard(list[i], res));
         }
       });
     } catch (e) {
+      trouble('Auslesen', e);
       failure = errorText(e);
     }
     if (scan !== job) return;
@@ -778,6 +905,7 @@
   let blockRun = 0;
 
   function blockNote(text, bad) {
+    if (text && text !== $('block-note').textContent && !text.includes('%')) JOURNAL.add(`Messwerte: ${text}`);
     $('block-note').textContent = text || '';
     $('block-note').hidden = !text;
     $('block-note').classList.toggle('bad', !!bad);
@@ -827,6 +955,7 @@
   async function startBlocks() {
     const run = ++blockRun;
     const current = bus;
+    shownAt = 0;
     if (!current) return;
     const active = () => run === blockRun && current === bus;
     resetBlockTiles();
@@ -851,6 +980,7 @@
       });
     } catch (e) {
       if (!active()) return;
+      trouble('Messwerte', e);
       blockNote(errorText(e), true);
       $('block-retry').hidden = false;
     }
@@ -872,6 +1002,7 @@
       } catch (e) {
         // Lief der Block schon, war es vielleicht nur eine verlorene Nachricht.
         if (!blockHistory.length || ++failed > 2) throw e;
+        trouble(`Block ${block}, wird wiederholt`, e);
         await sleep(300);
         continue;
       }
@@ -895,8 +1026,48 @@
       tile.classList.toggle('text', !numeric);
       tile.classList.toggle('long', text.length > 7);
       tile.querySelector('small').textContent = v.unit || '';
+      nameTile(tile, i, v.unit || '');
       drawTile(tile, numeric ? h : null, text, 10 ** -(text.split(',')[1] || '').length);
     });
+    logShown(`${moduleName(selection.module)}, Block ${selection.block}`, box);
+  }
+
+  // ---------- VW: zuschaltbare Bereiche ----------
+
+  const extras = window.EXTRAS.start({
+    session: () => ({ bus, demo, scanning: !!scan }), exclusive, getModules, moduleName, copyText,
+    errorText: (e) => { trouble(`Bereich ${view}`, e); return errorText(e); }, // steht damit auch im Protokoll
+  });
+
+  // Die Extras zeichnen sich selbst. Was dort zu sehen ist, kommt alle paar Sekunden ins Protokoll, wenn es sich ändert.
+  let seen = '';
+  setInterval(() => {
+    if (!elm || document.hidden || !extras.find(view)) return;
+    const text = screenText();
+    if (text !== seen) JOURNAL.add(`Zu sehen: ${text}`);
+    seen = text;
+  }, 5000);
+  $('open-extras').hidden = !extras.areas.length;
+  $('extras-list').append(...extras.areas.map((a) => {
+    const b = el('button', null, 'area');
+    b.append(el('b', a.title), el('span', a.text, 'soft'));
+    b.onclick = () => show(a.id);
+    return b;
+  }));
+
+  // Name und Sollwerte, soweit belegt. Die Einheit kennt die App erst mit der ersten Antwort.
+  function nameTile(tile, index, unit) {
+    if (tile.dataset.unit === unit) return;
+    tile.dataset.unit = unit;
+    const info = window.VWTARGETS.find(selection.module.number, selection.block, index, unit);
+    tile.querySelector('.name').textContent = info ? info.name : 'Feld ' + (index + 1);
+    for (const old of tile.querySelectorAll('.target')) old.remove();
+    for (const t of info ? info.targets : []) {
+      const line = el('div', null, 'target');
+      line.append(el('span', `Soll, ${t.when}`), el('b', t.text));
+      if (!t.own) line.append(el('span', 'Von einem verwandten Auto'));
+      tile.append(line);
+    }
   }
 
   // ---------- VW: Adapter ----------
@@ -929,9 +1100,12 @@
   $('nobt').hidden = !!navigator.bluetooth;
   $('connect').disabled = !navigator.bluetooth;
   $('connect').onclick = () => connect((chosen) => connectBle(setState, { chosen }), false);
-  $('demo').onclick = () => connect(async () => (mode === 'vw' ? new window.GolfSim({ stn: true }) : new DemoTransport()), true);
+  $('demo').onclick = () => connect(async () => (mode === 'vw' ? new window.GolfSim({ stn: true, workshop: extras.areas.length > 0 }) : new DemoTransport()), true);
   $('disconnect').onclick = disconnect;
   $('engine-only').onclick = engineOnly;
+  $('open-extras').onclick = () => show('extras');
+  $('extras-back').onclick = () => show('start');
+  for (const b of document.querySelectorAll('.area-back')) b.onclick = () => show('extras');
   $('reload').onclick = () => readCodes();
   $('clear').onclick = () => $('ask').showModal();
   $('ask-yes').onclick = clearCodes;
@@ -951,7 +1125,34 @@
   };
   $('copy-report').onclick = (e) => copyText(report(), e.currentTarget);
   $('last-report').onclick = (e) => copyText(report(), e.currentTarget);
-  for (const b of document.querySelectorAll('.copy-log')) b.onclick = () => copyText(logText(), b);
+  for (const b of document.querySelectorAll('.copy-log')) b.onclick = () => copyText(logText(b), b);
+  for (const b of document.querySelectorAll('.share-log')) {
+    b.hidden = !canShare;
+    b.onclick = () => shareLog(b);
+  }
+  $('clear-log').onclick = () => { JOURNAL.clear(); logBox(); };
+  $('mark').onclick = () => {
+    JOURNAL.add(`##### VOM NUTZER MARKIERT: Hier stimmt etwas nicht. Zu sehen: ${screenText()}`);
+    flushLog();
+    $('mark-box').hidden = false;
+    $('mark-box').scrollIntoView({ block: 'nearest' });
+  };
+
+  // Jeder Tipp und jeder unerwartete Fehler kommt ins Protokoll.
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest && e.target.closest('button, a, summary, label');
+    if (b) JOURNAL.add(`Getippt: ${(b.getAttribute('aria-label') || b.textContent).replace(/\s+/g, ' ').trim().slice(0, 80)}`);
+  }, true);
+  document.addEventListener('change', (e) => {
+    const t = e.target;
+    JOURNAL.add(`Gewählt: ${t.id || t.name || t.type} = ${t.selectedOptions ? t.selectedOptions[0] && t.selectedOptions[0].textContent : t.type === 'checkbox' ? t.checked : t.value}`);
+  }, true);
+  window.addEventListener('error', (e) => trouble(`Programm ${String(e.filename || '').split('/').pop()}:${e.lineno || 0}`, e.error || e.message));
+  window.addEventListener('unhandledrejection', (e) => trouble('Programm', e.reason));
+  window.addEventListener('pagehide', () => { JOURNAL.add('Seite geschlossen'); flushLog(); });
+  bleLog.onnote = JOURNAL.add;
+  JOURNAL.add('Seite geöffnet');
+  logBox();
   $('copyclose').onclick = () => $('copybox').close();
 
   $('block-quick').append(...[{ block: '', title: 'Eigene Blocknummer' }, ...window.VWDATA.engineBlocks].map((b) => {

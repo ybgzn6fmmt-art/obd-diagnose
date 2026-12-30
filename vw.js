@@ -45,7 +45,7 @@
 
   function isRead(p) {
     const [a, b, c, d] = p;
-    if (p.length === 2) return (a === 0x10 && b === 0x89) || (a === 0x1a && [0x91, 0x9b, 0x9f].includes(b)) || a === 0x21;
+    if (p.length === 2) return (a === 0x10 && b === 0x89) || (a === 0x1a && [0x91, 0x9a, 0x9b, 0x9f].includes(b)) || a === 0x21;
     return p.length === 4 && a === 0x18 && (b === 0 || b === 2) && c === 0xff && d === 0;
   }
 
@@ -366,6 +366,7 @@
 
     // Manche Geräte antworten erst in einer Diagnosesitzung. Die endet mit dem Kanal von selbst.
     async _read(address, payload) {
+      if (payload[0] !== 0x21) this.elm.unsettled(); // nur Messwerte werden im Protokoll gekürzt
       const open = this.channel && this.channel.address === address && this.channel.session;
       try {
         return await this._request(address, payload, open);
@@ -441,6 +442,7 @@
         }
         // Ohne Liste jede Adresse anklopfen. Die VCDS-Nummer ist dann nur bei diesen bekannt.
         const known = { 0x01: 0x01, 0x02: 0x02, 0x03: 0x03, 0x1f: 0x19 };
+        let broken = 0;
         for (let address = 1; address < 0x80; address++) {
           if (stopped()) return null;
           onStep(`Steuergeräte werden gesucht, ${Math.round((address / 0x7f) * 100)} %`);
@@ -449,8 +451,16 @@
             await this._close();
           } catch (e) {
             if (this.elm.closed || !(e instanceof ChannelError)) throw e;
+            // Der Datenbus ist weg, etwa weil die Zündung aus ist. Das sagt nichts über dieses Steuergerät.
+            if (e.kind === 'bus') {
+              if (++broken > 2) throw e;
+              address--;
+              continue;
+            }
+            broken = 0;
             if (e.kind === 'silent') continue;
           }
+          broken = 0;
           list.push({ number: known[address] || null, address });
         }
         return list;
@@ -488,14 +498,24 @@
 
     readBlock(module, number) {
       return this._exclusive(async () => {
-        const d = (await this._read(module.address, [0x21, number])).slice(1);
+        let d;
+        try { d = (await this._read(module.address, [0x21, number])).slice(1); } catch (e) {
+          this.elm.unsettled();
+          throw e;
+        }
+        this.elm.settled();
         const fields = [];
         for (let i = 0; i + 2 < d.length; i += 3) fields.push({ id: d[i], a: d[i + 1], b: d[i + 2] });
         return fields;
       });
     }
 
-    release() { return this._exclusive(() => this._close()); }
+    release() {
+      return this._exclusive(() => {
+        this.elm.unsettled();
+        return this._close();
+      });
+    }
   }
 
   // ---------- Motorsteuergerät über die K-Leitung ----------

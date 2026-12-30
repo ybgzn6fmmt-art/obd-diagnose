@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="light dark">
 <title>OBD Diagnose</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="style.css?v=7">
+<link rel="stylesheet" href="style.css?v=10">
 </head>
 <body>
 <header>
@@ -45,12 +45,21 @@
       </div>
       <div id="faillog" hidden>
         <button class="copy-log">Protokoll kopieren</button>
+        <button class="share-log" hidden>Protokoll als Datei teilen</button>
         <p class="hint">Das Protokoll zeigt, was Adapter und Auto geantwortet haben. Es kann deine Fahrgestellnummer enthalten. Ein Foto vom Fahrzeugschein ist nicht nötig, darauf stehen Name, Adresse und Kennzeichen.</p>
       </div>
     </div>
     <button id="connect" class="main">Verbinden</button>
     <button id="demo">Demo ohne Auto starten</button>
+    <button id="open-extras" hidden>Extras ansehen</button>
     <button id="last-report" hidden>Letzten Bericht kopieren</button>
+    <div id="old-log" hidden>
+      <h3>Protokoll</h3>
+      <p class="hint">Die letzten Verbindungen sind gespeichert, auch wenn die App zwischendurch zu war. Das Protokoll kann deine Fahrgestellnummer enthalten. Es bleibt auf deinem Gerät, bis du es selbst weitergibst.</p>
+      <button class="copy-log">Protokoll kopieren</button>
+      <button class="share-log" hidden>Protokoll als Datei teilen</button>
+      <button id="clear-log" class="quiet">Protokoll löschen</button>
+    </div>
     <div id="help" hidden>
       <h3>Adapter nicht in der Liste?</h3>
       <ul>
@@ -63,7 +72,7 @@
       </ul>
       <p id="diag" class="hint"></p>
     </div>
-    <p class="hint">Version 7</p>
+    <p class="hint">Version 10</p>
   </section>
 
   <!-- Standard-OBD2 -->
@@ -84,6 +93,7 @@
     <h2>Fahrzeug</h2>
     <dl id="car"></dl>
     <button class="copy-log">Protokoll kopieren</button>
+    <button class="share-log" hidden>Protokoll als Datei teilen</button>
     <p class="hint">Das Protokoll hilft bei der Fehlersuche und kann deine Fahrgestellnummer enthalten. Die Daten bleiben auf deinem Gerät, bis du sie selbst weitergibst.</p>
   </section>
 
@@ -122,15 +132,63 @@
     <p id="block-note" class="note" role="status" hidden></p>
     <button id="block-retry" hidden>Erneut lesen</button>
     <div id="block-tiles" class="tiles"></div>
-    <p class="hint">Was ein Feld bedeutet, hängt vom Steuergerät ab. Die Umrechnungsformeln stammen aus freien Projekten, nicht von VW. Prüfe auffällige Werte deshalb gegen, bevor du Teile tauschst. Während der Fahrt nur vom Beifahrer bedienen lassen.</p>
+    <p class="hint">Was ein Feld bedeutet, hängt vom Steuergerät ab. Formeln, Namen und Sollwerte stammen aus freien Quellen, nicht von VW. Prüfe auffällige Werte deshalb gegen, bevor du Teile tauschst. Während der Fahrt nur vom Beifahrer bedienen lassen.</p>
+  </section>
+
+  <!-- Zuschaltbare Bereiche, siehe extras.js -->
+  <section id="view-extras" hidden>
+    <div class="row"><h2>Extras</h2><button id="extras-back" class="quiet">Zurück</button></div>
+    <div id="extras-list"></div>
+    <p class="hint">An deinem Auto liest die App hier nur. Alles, was etwas verändert oder bewegt, ist gesperrt und läuft bisher nur in der Demo.</p>
+  </section>
+
+  <section id="view-turbo" hidden>
+    <div class="row"><h2>Turbo und Motor</h2><button class="area-back quiet">Zurück</button></div>
+    <div id="turbo"></div>
+  </section>
+  <section id="view-service" hidden>
+    <div class="row"><h2>Service</h2><button class="area-back quiet">Zurück</button></div>
+    <div id="service"></div>
+  </section>
+
+  <section id="view-actuators" hidden>
+    <div class="row"><h2>Stellgliedtest</h2><button class="area-back quiet">Zurück</button></div>
+    <div id="actuators"></div>
+  </section>
+
+  <section id="view-coding" hidden>
+    <div class="row"><h2>Codieren</h2><button class="area-back quiet">Zurück</button></div>
+    <div class="note">
+      <h3>Ändern ist noch gesperrt</h3>
+      <p>Die App liest hier nur. Ändern kommt erst dazu, wenn das Auslesen aller Steuergeräte an deinem Auto geklappt hat.</p>
+    </div>
+    <p id="coding-status" role="status"></p>
+    <button id="coding-read" class="main" hidden>Einstellungen lesen</button>
+    <button id="coding-copy" hidden>Sicherung kopieren</button>
+    <p class="hint">„Ungeprüft“ heißt: Keine Quelle nennt die Einstellung für genau dieses Steuergerät. Die Anzeige kann dann falsch sein.</p>
+    <div id="coding-functions"></div>
+    <h3 id="coding-units-title" hidden>Gelesene Steuergeräte</h3>
+    <div id="coding-units"></div>
+    <h3>Was die App nie ändert</h3>
+    <ul id="coding-never"></ul>
   </section>
 
   <section id="view-adapter" hidden>
     <h2>Adapter</h2>
     <dl id="adapter"></dl>
     <button class="copy-log">Protokoll kopieren</button>
+    <button class="share-log" hidden>Protokoll als Datei teilen</button>
     <p class="hint">Das Protokoll hilft bei der Fehlersuche und kann deine Fahrgestellnummer enthalten. Die Daten bleiben auf deinem Gerät, bis du sie selbst weitergibst.</p>
   </section>
+
+  <div id="trouble" hidden>
+    <button id="mark" class="quiet">Hier stimmt etwas nicht</button>
+    <div id="mark-box" class="note" role="status" hidden>
+      <p>Die Stelle ist im Protokoll markiert. Du kannst weitermachen oder das Protokoll gleich weitergeben.</p>
+      <button class="copy-log">Protokoll kopieren</button>
+      <button class="share-log" hidden>Protokoll als Datei teilen</button>
+    </div>
+  </div>
 </main>
 
 <nav id="tabs" hidden>
@@ -139,6 +197,7 @@
   <button data-mode="obd" data-view="car">Fahrzeug</button>
   <button data-mode="vw" data-view="modules">Steuergeräte</button>
   <button data-mode="vw" data-view="blocks">Messwerte</button>
+  <button data-mode="vw" data-view="extras">Extras</button>
   <button data-mode="vw" data-view="adapter">Adapter</button>
 </nav>
 
@@ -158,11 +217,25 @@
 </dialog>
 
 <!-- Die Nummer bei jeder Änderung erhöhen, sonst zeigt das Handy die alte Version aus dem Zwischenspeicher. -->
-<script src="obd.js?v=7"></script>
-<script src="codes.js?v=7"></script>
-<script src="vwdata.js?v=7"></script>
-<script src="vw.js?v=7"></script>
-<script src="vwsim.js?v=7"></script>
-<script src="app.js?v=7"></script>
+<script src="journal.js?v=10"></script>
+<script src="obd.js?v=10"></script>
+<script src="codes.js?v=10"></script>
+<script src="vwdata.js?v=10"></script>
+<script src="vwtargets.js?v=10"></script>
+<script src="vw.js?v=10"></script>
+<script src="vwsim.js?v=10"></script>
+<script src="turbo.js?v=10"></script>
+<script src="turboview.js?v=10"></script>
+<script src="coding.js?v=10"></script>
+<script src="codingdata.js?v=10"></script>
+<script src="codingfunctions.js?v=10"></script>
+<script src="codingview.js?v=10"></script>
+<script src="workshop.js?v=10"></script>
+<script src="service.js?v=10"></script>
+<script src="serviceview.js?v=10"></script>
+<script src="actuators.js?v=10"></script>
+<script src="actuatorview.js?v=10"></script>
+<script src="extras.js?v=10"></script>
+<script src="app.js?v=10"></script>
 </body>
 </html>

@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="de">
+<meta charset="utf-8">
+<title>OBD Diagnose: Tests zum Stellgliedtest</title>
+<pre id="out">Läuft …</pre>
+<script src="obd.js"></script>
+<script src="codes.js"></script>
+<script src="vwdata.js"></script>
+<script src="vw.js"></script>
+<script src="vwsim.js"></script>
+<script src="coding.js"></script>
+<script src="workshop.js"></script>
+<script src="actuators.js"></script>
+<script src="actuatorview.js"></script>
+<script>
+(async () => {
+  const { Elm } = OBD;
+  const { VwBus } = VW;
+  const { RULES, NEVER } = WORKSHOP;
+  const { AREAS, BEFORE, WARNING, identify, track, report } = ACTUATORS;
+  const lines = []; let failed = 0;
+  const show = () => { document.getElementById('out').textContent = lines.join('\n'); };
+  const check = (name, ok, detail) => { if (!ok) failed++; lines.push((ok ? 'ok      ' : 'FEHLER  ') + name + (ok || detail == null ? '' : ': ' + detail)); show(); };
+  const eq = (name, got, want) => check(name, JSON.stringify(got) === JSON.stringify(want), `${JSON.stringify(got)} statt ${JSON.stringify(want)}`);
+  const areaOf = (n) => AREAS.find((a) => a.number === n);
+  const name = (n, code) => identify(areaOf(n), code).name;
+
+  // real: ein Adapter, der kein Simulator ist, aber alles an ihn weiterreicht, wie am echten Auto
+  const open = async ({ real = false, change, ...rest } = {}) => {
+    const sim = new GolfSim({ virtual: true, stn: true, workshop: true, running: false, ...rest });
+    if (change) change(sim);
+    const elm = new Elm(!real ? sim : { write: (x) => sim.write(x), close: () => sim.close(), set ondata(f) { sim.ondata = f; }, set onclose(f) { sim.onclose = f; } });
+    elm.timeScale = 0.03;
+    await elm.reset();
+    const bus = new VwBus(elm, sim.clock);
+    await bus.start();
+    return { sim, elm, bus };
+  };
+  const changing = (sim) => sim.requests.filter((r) => /^(14|27|2[CEF]|3[0-9BD])/.test(r.request)).length;
+
+  try {
+    // ---------- Daten ----------
+
+    eq('Bereiche: genau die erlaubten, keiner aus der Verbotsliste', [AREAS.map((a) => a.number).sort(), AREAS.filter((a) => NEVER.includes(a.number)).length], [RULES.test.slice().sort(), 0]);
+    const parts = AREAS.flatMap((a) => a.parts.map((p) => ({ a, p })));
+    eq('Jedes Bauteil: Beobachtung, Belegstand und Quelle', parts.filter(({ p }) => !p.look || !p.proof.text || (p.proof.text !== 'Ungeprüft' && !p.sources.length) || p.sources.some((s) => !/^https?:\/\/\S+$/.test(s.url))).map(({ p }) => p.name), []);
+    eq('Nummern: richtig geschrieben und je Bereich nur einmal', parts.filter(({ a, p }) => p.codes.some((c) => !/^(\d{5}|P\d{4})$/.test(c) || a.parts.filter((x) => x.codes.includes(c)).length > 1)).map(({ p }) => p.name), []);
+    const texts = [...BEFORE, WARNING, ...AREAS.flatMap((a) => [a.about, a.note, a.watch, a.confirm, ...a.before, ...a.warnings, ...a.parts.flatMap((p) => [p.name, p.look, p.care, p.needs, p.note, p.proof.text])])];
+    eq('Texte ohne Gedankenstrich und Ausrufezeichen', texts.filter((t) => /[–—!]/.test(t)), []);
+    eq('Fenster und Türen: höchste Warnstufe', AREAS.filter((a) => a.confirm).map((a) => a.number), [0x46, 0x42, 0x52]);
+    check('Warnungen nennen das Wichtigste', AREAS.filter((a) => a.confirm).every((a) => /vertauscht/.test(a.warnings) && /Einklemmschutz/.test(a.warnings) && /Schlüssel/.test(a.warnings)) && /Kühlerlüfter/.test(areaOf(1).warnings) && /Kraftstoffanlage ist geschlossen/.test(areaOf(1).before) && /Motorhaube/.test(areaOf(9).before) && /Finger weg/.test(areaOf(9).warnings));
+
+    // ---------- Namen und Nummern ----------
+
+    eq('Motor: P-Code als Hexzahl', (({ number, p, name }) => [number, p, name])(identify(areaOf(1), 0x3103)), ['12547', 'P3103', 'Saugrohrklappe V157']);
+    eq('Motor: fünfstellige Nummern', [1262, 1265, 1266, 1259].map((c) => [identify(areaOf(1), c).p, name(1, c)]), [['', 'Ladedruck, Ventil N75'], ['', 'Abgasrückführung, Ventil N18'], ['', 'Vorglühen'], ['', 'Kraftstoffpumpe']]);
+    eq('Motor: alte Zählung ab 16384', [identify(areaOf(1), 16787).p, name(1, 16787), name(1, 19556)], ['P0403', 'Abgasrückführung, Ventil N18', 'Saugrohrklappe V157']);
+    eq('Unbekannt bleibt unbekannt, auch wenn der Fehlercode einen Text hat', [identify(areaOf(1), 0x0401), identify(areaOf(9), 1500), identify(areaOf(0x42), 2188)].map((i) => [i.number, i.p, i.name, i.part]), [['01025', 'P0401', null, null], ['01500', '', null, null], ['02188', '', null, null]]);
+    eq('Namen aus der VW-Liste', [name(9, 153), name(8, 716), name(0x46, 1134)], ['Scheibenwischermotor Fahrerseite V216', 'Stellmotor für Umluftklappe V113', 'Alarmhorn H12']);
+    eq('Dieselbe Zahl ist außerhalb des Motors kein P-Code', identify(areaOf(9), 0x3103).p, '');
+    const entries = [];
+    for (const s of [{ code: null }, { code: 5 }, { code: 5, value: { id: 2, a: 1, b: 1 } }, { code: 6 }, { code: 5 }]) track(entries, s);
+    eq('Ein Eintrag je gemeldetem Bauteil', entries.map((e) => [e.code, !!e.value]), [[5, true], [6, false], [5, false]]);
+
+    // ---------- Oberfläche ----------
+
+    const pageHtml = new DOMParser().parseFromString(await (await fetch('index.html')).text(), 'text/html');
+    const box = document.importNode(pageHtml.getElementById('view-actuators'), true);
+    document.body.append(box);
+    box.hidden = false;
+    let session = { bus: null, demo: true, scanning: false };
+    let copied = '';
+    let chain = Promise.resolve();
+    const env = {
+      session: () => session,
+      exclusive: (fn) => { const r = chain.then(fn); chain = r.catch(() => {}); return r; },
+      getModules: async (bus, onStep, stopped) => (await bus.modules(onStep, stopped)) || [],
+      moduleName: (m) => VWDATA.moduleName(m.number), copyText: (t) => { copied = t; }, errorText: OBD.errorText,
+    };
+    const view = ACTUATORVIEW(env);
+    const text = () => box.querySelector('#actuators').textContent;
+    const find = (label) => [...box.querySelectorAll('button')].find((b) => b.textContent === label);
+    const press = (label) => { const b = find(label); if (!b) throw new Error(`Knopf fehlt: ${label}`); b.click(); };
+    const enter = (n) => [...box.querySelectorAll('.area')].find((b) => b.querySelector('b').textContent === VWDATA.moduleName(n)).click();
+    const idle = async () => { await chain; await new Promise((r) => { const c = new MessageChannel(); c.port1.onmessage = r; c.port2.postMessage(0); }); };
+    // Der Simulator wartet nicht wirklich. Deshalb tippt der „Nutzer“ genau dann, wenn die App auf die nächste Abfrage wartet.
+    const user = (car, act) => {
+      const { clock } = car.sim;
+      car.bus.clock = { now: clock.now, sleep: (ms) => { if (ms === 300) act(); return clock.sleep(ms); } };
+    };
+    const connect = async (options, demo = true) => {
+      const car = await open(options);
+      session = { bus: car.bus, demo, scanning: false };
+      view.reset();
+      view.leave();
+      view.draw();
+      await idle();
+      return car;
+    };
+    const prepare = (n) => { enter(n); press('Test vorbereiten'); const tick = box.querySelector('input'); if (tick) tick.click(); };
+    const run = async (n) => { prepare(n); press('Test jetzt starten'); await idle(); };
+    const rows = () => [...box.querySelectorAll('.module li')].map((li) => [li.querySelector('b').textContent, li.querySelector('p').textContent]);
+
+    view.draw();
+    eq('Ohne Auto: alle Bereiche, kein Start', [box.querySelectorAll('.area').length, /Nur zum Ansehen/.test(text()), !!find('Test vorbereiten')], [10, true, false]);
+    const flawed = [];
+    for (const a of AREAS) {
+      enter(a.number);
+      const details = [...box.querySelectorAll('.fn')];
+      if (details.length !== a.parts.length || details.some((d) => !/Woran du merkst/.test(d.textContent)) || find('Test vorbereiten') || find('Test jetzt starten')) flawed.push(a.number);
+      press('Alle Bereiche');
+    }
+    eq('Ohne Auto: Bauteile je Bereich ansehbar', flawed, []);
+    check('Airbag, Bremsen, Lenkung, Wegfahrsperre: nie, mit Begründung', /nie ansteuertAirbag, Bremsen mit ABS, Lenkung und Wegfahrsperre\. Ein Fehler dort/.test(text()));
+
+    // ---------- Echtes Auto: gesperrt ----------
+
+    let car = await connect({ real: true }, false);
+    check('Am Auto: Sperre steht schon in der Übersicht', /Am Auto noch gesperrt/.test(text()));
+    const locked = [];
+    for (const a of AREAS) {
+      enter(a.number);
+      if (!/Am Auto noch gesperrt/.test(text()) || find('Test vorbereiten') || find('Test jetzt starten')) locked.push(a.number);
+      press('Alle Bereiche');
+    }
+    view.leave(); view.draw(); view.stop(); view.draw();
+    await idle();
+    eq('Am Auto: in keinem Bereich ein Start, keine verändernde Anfrage', [locked, changing(car.sim), car.sim.work, car.sim.busy], [[], 0, [], []]);
+    eq('Am Auto: Motor des Simulators unberührt', car.sim.opt.running, false);
+
+    // ---------- Ablauf in der Demo ----------
+
+    for (const testSteps of [2, 1]) {
+      car = await connect({ testSteps, running: true });
+      eq(`${testSteps} Schritte: gefundene Steuergeräte erkannt`, [...box.querySelectorAll('.act-found')].map((x) => x.parentNode.querySelector('b').textContent).join(), [1, 8, 9, 0x17, 0x46, 0x42, 0x52, 0x56, 0x76].map(VWDATA.moduleName).join());
+      prepare(1);
+      eq(`${testSteps} Schritte: ohne Bestätigung nichts gesendet`, [changing(car.sim), car.sim.opt.running, /Kühlerlüfter/.test(text()), /bestimmt die Reihenfolge/.test(text())], [0, true, true, true]);
+      const seen = [];
+      let nodes = null;
+      let same = true;
+      user(car, () => {
+        const now = [find('Weiter'), find('Stopp')];
+        same = same && !!now[1] && (!nodes || nodes.every((x, i) => x === now[i]));
+        nodes = now;
+        seen.push([box.querySelector('.act-name').textContent, /kein neuer Name/.test(text())]);
+        if (/Ladedruck/.test(text()) && find('Hat reagiert').getAttribute('aria-pressed') === 'false') press('Hat reagiert');
+        if (/Vorglühen/.test(text()) && find('Nichts bemerkt').getAttribute('aria-pressed') === 'false') press('Nichts bemerkt');
+        press('Weiter');
+      });
+      press('Test jetzt starten');
+      check(`${testSteps} Schritte: Stopp ist sofort da, Weiter noch nicht`, !find('Stopp').disabled && find('Weiter').disabled);
+      await idle();
+      const names = ['Abgasrückführung, Ventil N18', 'Ladedruck, Ventil N75', 'Saugrohrklappe V157', 'Vorglühen'];
+      eq(`${testSteps} Schritte: angezeigt wird, was das Steuergerät nennt`, seen, names.flatMap((n) => (testSteps === 2 ? [[n, false], [n, true]] : [[n, false]])));
+      check(`${testSteps} Schritte: Knöpfe bleiben dieselben, Stopp immer da`, same);
+      eq(`${testSteps} Schritte: Ergebnis`, rows(), [['01265', names[0]], ['01262', names[1]], ['12547', names[2]], ['01266', names[3]]]);
+      eq(`${testSteps} Schritte: beendet, nichts läuft, Motor der Demo aus`, [/mit allen Bauteilen durch/.test(text()), car.sim.busy, car.sim.forbidden, car.sim.opt.running], [true, [], [], false]);
+      press('Ergebnis kopieren');
+      check(`${testSteps} Schritte: Ergebnis kopiert`, copied.includes('DEMO, alle Werte sind erfunden') && copied.includes('Steuergerät: Motor, Adresse 01, Teilenummer 1K0DEMO906AA')
+        && copied.includes(`2. 01262: Ladedruck, Ventil N75\n   Hat reagiert, „Weiter“ getippt: ${testSteps}`) && copied.includes('3. 12547 (P3103): Saugrohrklappe V157\n   Keine Antwort') && copied.includes('heißt nicht, dass ein Bauteil kaputt ist'), copied);
+      view.leave();
+      eq(`${testSteps} Schritte: nach dem Verlassen läuft der Motor der Demo wieder`, car.sim.opt.running, true);
+    }
+
+    car = await open();
+    session = { bus: car.bus, demo: true, scanning: false };
+    view.reset();
+    view.draw();
+    enter(1);
+    const early = [/werden gesucht/.test(text()), /Nicht gefunden/.test(text()), !!find('Test vorbereiten')];
+    await idle();
+    eq('Während der Suche steht nirgends „Nicht gefunden“, danach geht es weiter', [early, !!find('Test vorbereiten')], [[true, false, false], true]);
+
+    // Türen: Bestätigung ist Pflicht. Dazu Rückmeldung und unbekannte Nummern.
+    car = await connect();
+    enter(0x42);
+    press('Test vorbereiten');
+    find('Test jetzt starten').click();
+    await idle();
+    eq('Tür: ohne Haken kein Start', [find('Test jetzt starten').disabled, changing(car.sim), /Höchste Warnstufe/.test(text())], [true, 0, true]);
+    box.querySelector('input').click();
+    let back = false;
+    user(car, () => { back = back || /Nummer 02188.*Rückmeldung: 100,0 %/.test(text()); press('Weiter'); });
+    press('Test jetzt starten');
+    await idle();
+    eq('Tür: Rückmeldung gezeigt, unbekannte Nummern offen genannt', [back, rows()], [true, [['02188', 'Name unbekannt'], ['01482', 'Name unbekannt']]]);
+    press('Anderen Bereich wählen');
+    user(car, () => press('Weiter'));
+    await run(0x46);
+    press('Anderen Bereich wählen');
+    press('Alle 2 Ergebnisse kopieren');
+    eq('Alle Ergebnisse zusammen kopiert', [copied.match(/OBD Diagnose: Stellgliedtest/g).length, /01134: Alarmhorn H12/.test(copied), /02188: Name unbekannt/.test(copied)], [2, true, true]);
+
+    car = await connect({ testSteps: 1 });
+    user(car, () => press('Weiter'));
+    await run(0x08);
+    eq('Klima mit einem Schritt: alles Genannte steht in der Liste', [rows().map((r) => r[0]), car.sim.busy], [['01809', '00716', '01272', '01273'], []]);
+
+    // ---------- Beenden ----------
+
+    const cases = [
+      ['Stopp', () => press('Stopp'), /Du hast den Test beendet/],
+      ['Verlassen', () => view.leave(), /weil du den Bereich verlassen hast/],
+      ['App im Hintergrund', () => {
+        Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+        document.dispatchEvent(new Event('visibilitychange'));
+        delete document.hidden;
+      }, /nicht mehr im Vordergrund/],
+      ['Zeitablauf', () => {}, /30 Sekunden lang niemand/],
+    ];
+    for (const [label, end, want] of cases) {
+      car = await connect();
+      let polls = 0;
+      user(car, () => { if (++polls === 3) end(); });
+      await run(1);
+      const [started, ended] = car.sim.work;
+      eq(`${label}: beendet, erklärt, nichts läuft`, [want.test(text()), started.did, ended.did, car.sim.work.length, car.sim.busy, car.sim.forbidden], [true, 'gestartet', 'beendet', 2, [], []]);
+      if (label === 'Zeitablauf') check('Zeitablauf: nach etwa 30 Sekunden', ended.ms > 29000 && ended.ms < 34000, ended.ms);
+      if (label === 'Verlassen') eq('Verlassen: Motor der Demo läuft wieder', car.sim.opt.running, true);
+    }
+
+    for (const [label, end] of [['Stopp', () => press('Stopp')], ['Verlassen', () => view.leave()]]) {
+      car = await connect();
+      prepare(1);
+      press('Test jetzt starten');
+      end();
+      await idle();
+      eq(`${label} noch vor dem Start: nichts gestartet, keine Fehlermeldung`, [car.sim.work, !!box.querySelector('.bad'), /Test beendet|wurde beendet/.test(text())], [[], false, true]);
+    }
+
+    car = await connect();
+    prepare(0x46);
+    view.leave();
+    view.draw();
+    eq('Verlassen auf der Seite mit den Warnungen: neu bestätigen', [!!find('Test jetzt starten'), !!find('Test vorbereiten')], [false, true]);
+
+    // Verbindung weg: Die App kann nichts mehr beenden und muss es sagen.
+    car = await connect();
+    let n = 0;
+    user(car, () => { if (++n === 3) { car.sim.unplug(); session = { ...session, bus: null }; view.stop(); } });
+    await run(1);
+    let dialog = document.querySelector('dialog[open]');
+    eq('Verbindung weg: Warnung im Vordergrund und im Ergebnis, Gesehenes bleibt', [!!dialog && /Zündung aus/.test(dialog.textContent), /Schalte die Zündung aus/.test(text()), rows().length], [true, true, 1]);
+    dialog.querySelector('button').click();
+    press('Ergebnis kopieren');
+    check('Verbindung weg: steht auch im kopierten Text', /noch etwas laufen/.test(copied), copied);
+    session = { ...session, bus: null };
+    view.draw();
+    press('Alle Bereiche');
+    check('Verbindung weg: Übersicht wieder nur zum Ansehen', /Nur zum Ansehen/.test(text()));
+
+    // Neu verbunden, während der alte Test noch läuft: Er wird beendet und taucht nicht im neuen Ergebnis auf.
+    car = await connect();
+    n = 0;
+    user(car, () => { if (++n === 3) view.reset(); });
+    await run(1);
+    view.draw();
+    await idle();
+    eq('Neu verbunden mittendrin: beendet, Übersicht leer', [car.sim.busy, box.querySelectorAll('.area').length, !!find('Ergebnis kopieren'), car.sim.opt.running], [[], 10, false, true]);
+
+    // ---------- Ablehnung ----------
+
+    car = await connect({ testOnce: true });
+    user(car, () => press('Weiter'));
+    await run(0x17);
+    press('Anderen Bereich wählen');
+    await run(0x17);
+    eq('Zweiter Durchlauf abgelehnt: erklärt, kein Defekt, nichts läuft', [/Zündung aus und wieder an/.test(text()), /nicht, dass etwas kaputt ist/.test(text()), car.sim.busy, !!document.querySelector('dialog[open]')], [true, true, [], false]);
+    car = await connect({ change: (s) => { s.modules.find((m) => m.number === 1)._workStep = () => 0x22; } });
+    user(car, () => press('Weiter'));
+    await run(1);
+    eq('„Weiter“ abgelehnt: Bisheriges bleibt, kein Defekt, nichts läuft', [rows().length, /„Weiter“ abgelehnt.*nicht, dass etwas kaputt/.test(text()), car.sim.busy], [1, true, []]);
+    car = await connect();
+    await run(0x56);
+    eq('Steuergerät ohne Test: Absage statt Defekt', [/bietet das nicht an.*nicht, dass etwas kaputt/.test(text()), rows().length, car.sim.work], [true, 0, []]);
+    press('Anderen Bereich wählen');
+    await run(0x76);
+    eq('Im Verzeichnis, antwortet aber nicht: erklärt, nichts gestartet', [/antwortet nicht/.test(text()), car.sim.work, !!document.querySelector('dialog[open]')], [true, [], false]);
+    press('Anderen Bereich wählen');
+    enter(0x69);
+    eq('Nicht gefundenes Steuergerät: kein Start', [/Nicht gefunden/.test(text()), !!find('Test vorbereiten')], [true, false]);
+
+    // ---------- Sonderfälle ----------
+
+    car = await connect();
+    session = { ...session, scanning: true };
+    prepare(1);
+    press('Test jetzt starten');
+    await idle();
+    eq('Während des Auslesens: kein wartender Start', [/liest gerade/.test(text()), car.sim.work], [true, []]);
+    session = { ...session, scanning: false, bus: Object.assign(Object.create(car.bus), { engineOnly: true }) };
+    view.reset();
+    view.draw();
+    enter(1);
+    eq('Nur Motor erreichbar: kein Start', [/erreicht nur den Motor/.test(text()), !!find('Test vorbereiten')], [true, false]);
+    car = await connect({ gatewayList: false });
+    check('Ohne Verzeichnis: nur Bekanntes startbar', box.querySelectorAll('.act-found').length === 1);
+    car = await connect({ change: (s) => { s.modules.find((m) => m.number === 1).part = '<img src=x>'; } });
+    user(car, () => press('Weiter'));
+    await run(1);
+    eq('Text aus dem Auto wird nie zu HTML', [/<img src=x>/.test(text()), box.querySelectorAll('img').length], [true, 0]);
+
+    // ---------- Schlechte Verbindung ----------
+
+    let left = 0; let silent = 0; let good = 0;
+    for (let seed = 1; seed <= 20; seed++) {
+      try { car = await connect({ drop: 0.01, seed }); } catch (e) { continue; }
+      if (!box.querySelector('.act-found')) continue;
+      user(car, () => press('Weiter'));
+      await run(1);
+      dialog = document.querySelector('dialog[open]');
+      if (car.sim.busy.length && !dialog) left++;
+      if (dialog) dialog.querySelector('button').click();
+      if (!/Ergebnis: Motor/.test(text())) silent++;
+      if (rows().length === 4) good++;
+    }
+    eq('Verlorene Nachrichten: nie läuft unbemerkt etwas weiter, immer ein Ergebnis', [left, silent], [0, 0]);
+    check('1 % verloren: meistens klappt es', good >= 14, `${good} von 20`);
+    box.remove();
+  } catch (e) {
+    check('Tests abgebrochen', false, e.stack || e.message);
+  }
+  lines.push('', failed ? `${failed} FEHLGESCHLAGEN` : 'Alle Tests bestanden');
+  show();
+})();
+</script>
+</html>

@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="de">
+<meta charset="utf-8">
+<title>OBD Diagnose: Tests zum Codieren</title>
+<pre id="out">Läuft …</pre>
+<script src="obd.js"></script>
+<script src="vw.js"></script>
+<script src="vwsim.js"></script>
+<script src="coding.js"></script>
+<script src="vwdata.js"></script>
+<script src="codingdata.js"></script>
+<script src="codingfunctions.js"></script>
+<script src="codingview.js"></script>
+<script>
+(async () => {
+  const { Elm } = OBD;
+  const { VwBus } = VW;
+  const { CodingBus, CodingError, WRITE_LIST, READABLE } = CODING;
+  const lines = []; let failed = 0;
+  const show = () => { document.getElementById('out').textContent = lines.join('\n'); };
+  const check = (name, ok, detail) => { if (!ok) failed++; lines.push((ok ? 'ok      ' : 'FEHLER  ') + name + (ok || detail == null ? '' : ': ' + detail)); show(); };
+  const eq = (name, got, want) => check(name, JSON.stringify(got) === JSON.stringify(want), `${JSON.stringify(got)} statt ${JSON.stringify(want)}`);
+  const caught = (p) => p.then((r) => ({ message: 'kein Fehler', result: r }), (e) => e);
+  const bytes = (s) => s.replace(/\s/g, '').match(/../g).map((b) => parseInt(b, 16));
+  const hex = (b) => b.map((x) => x.toString(16).toUpperCase().padStart(2, '0')).join('');
+  const chars = (s) => [...s].map((c) => c.charCodeAt(0));
+
+  const COMFORT = { number: 0x46, address: 0x21 };
+  const DOOR = { number: 0x42, address: 0x22 };
+  const POWER = { number: 0x09, address: 0x20 };
+  // Freigaben für die erfundenen Teilenummern des Simulators
+  const RULES = [
+    { id: 'a', number: 0x46, kind: 'long', length: 7, part: /^1K0DEMO959AK$/, byte: 4, bit: 1 },
+    { id: 'b', number: 0x46, kind: 'long', length: 7, part: /^1K0DEMO959AK$/, byte: 4, bit: 0, inverted: true },
+    { id: 'c', number: 0x42, kind: 'short', length: 3, part: /^1K0DEMO959AH$/, byte: 2, bit: 0 },
+    { id: 'd', number: 0x09, kind: 'long', length: 23, part: /^1K0DEMO937AD$/, byte: 12, bit: 7 },
+    { id: 'fremd', number: 0x46, kind: 'long', length: 7, part: /^1K0959433/, byte: 4, bit: 3 },
+    { id: 'lang', number: 0x46, kind: 'long', length: 8, part: /^1K0DEMO959AK$/, byte: 4, bit: 3 },
+  ];
+
+  // Für die Schreibtests: kurze erfundene Codierungen mit erfundenen Teilenummern, passend zu RULES
+  const INVENTED = {
+    0x09: ['1K0DEMO937AD', '05800A2340150000140000001400000000085C00010000'],
+    0x42: ['1K0DEMO959AH', '0000B4'],
+    0x46: ['1K0DEMO959AK', '11000840057F00'],
+  };
+
+  const open = async (options = {}, change) => {
+    const { volts = 12.8, asDemo = false, ...rest } = options;
+    const sim = new GolfSim({ virtual: true, writable: true, running: false, ...rest });
+    if (!asDemo) for (const m of sim.modules) if (INVENTED[m.number]) Object.assign(m, { part: INVENTED[m.number][0], coding: bytes(INVENTED[m.number][1]) });
+    const at = sim._at.bind(sim);
+    sim._at = (c) => (c === 'RV' ? [volts === null ? '?' : volts + 'V', 5] : at(c));
+    if (change) change(sim);
+    const elm = new Elm(sim);
+    elm.timeScale = 0.03;
+    await elm.reset();
+    const bus = new VwBus(elm, sim.clock);
+    await bus.start();
+    let kept = '';
+    const store = { load: () => kept, save: (all) => { kept = all; } };
+    const unit = (m) => sim.modules.find((x) => x.addr === m.address);
+    return { sim, elm, bus, store, unit, value: (m) => hex(unit(m).coding), coder: new CodingBus(bus, { store, rules: RULES }) };
+  };
+
+  try {
+    // ---------- Aufbau der Antworten, mit Beispielen aus echten Autos (Quellen in CODIEREN.md) ----------
+
+    const door = CODING.parseIdent([...chars('1K0959702AE 1519'), ...bytes('03 00 01 B4 00 00 00 00 00 42'), ...chars('J387  TUER-SG BT   ')]);
+    eq('Kurze Codierung, Tür Golf 6', [door.part, door.software, door.type, door.short, door.component], ['1K0959702AE', '1519', 3, [0, 1, 0xb4], 'J387 TUER-SG BT']);
+    eq('Softwarestand mit gesetztem obersten Bit', CODING.parseIdent([...chars('1K0959703AG '), 0xb1, 0x34, 0x30, 0x31, ...bytes('03 00 00 90 00 00 00 00 00 00')]).software, '1401');
+    eq('Lange Codierung, Gateway Golf 6', hex(CODING.parseLong(bytes('00 00 00 00 00 42 30 30 38 31 10 0B E9 A0 7F 46 40 02 02 00 20 02 FF')).bytes), 'E9A07F46400202002002');
+    const engine = CODING.parseLong(bytes('01 DC 5A 10 00 BF 30 30 31 30 10 09 01 03 00 0C 18 0F 01 60 FF'));
+    eq('Lange Codierung, zweites Beispiel', [hex(engine.bytes), engine.tail], ['0103000C180F0160', [0xff]]);
+    eq('Unbekannter Aufbau wird nicht gedeutet', [CODING.parseLong(bytes('00 00 00 00 00 42 30 30 38 31 11 03 E9 A0 FF')), CODING.parseLong(bytes('00 00 00 00 00 42 30 30 38 31 10 0B E9 A0')), CODING.parseIdent([1, 2, 3])], [null, null, null]);
+    const ident = (type, name) => [...chars('1K0920000X  0001'), type, 0, 1, 0xb4, 0, 0, 0, 0, 0, 0x42, ...chars(name)];
+    eq('Beide Antworten zusammen: lang ohne zweite Antwort bleibt offen', [CODING.parseCoding(ident(3, 'TEST')).text, CODING.parseCoding(ident(0x10, 'TEST')).kind, CODING.parseCoding(ident(0x10, 'TEST')).bytes, CODING.parseCoding(ident(0, 'TEST')).kind, CODING.parseCoding([]).kind], ['0000436', 'none', [], 'none', 'none']);
+    const named = ['VDD WVWZZZ1KDEMO00001 WVWZZZ1KDEMO00001', 'KOMBI      WVWZZZ1KD', 'WVWZZZ1KDEMO00001', 'TMBZZZ1KDEMAA0001 A', 'KOMBIINSTRUMENT VDD WVWZZZ1KDEMO00001'].map((name) => CODING.parseCoding(ident(3, name)));
+    eq('Keine Fahrgestellnummer in Anzeige und Sicherung, auch nicht abgeschnitten', named.map((c) => c.component), ['VDD ***', 'KOMBI ***', '***', '*** A', 'KOMBIINSTRUMENT VDD']);
+    check('Sicherung ohne Fahrgestellnummer', named.every((c) => !/ZZZ|1KD/.test(CODING.formatBackup({ ...c, number: 0x17 }))));
+    eq('Schreiben kurz, wie an der Tür mitgeschnitten', hex(CODING.writeRequest({ kind: 'short', workshop: bytes('00 00 00 00 00 42'), version: chars('1519') }, [0, 0, 0xb4])), '3B9A00000000004231353139030000B4');
+    eq('Schreiben lang: gelesene Antwort mit neuer Codierung', hex(CODING.writeRequest({ ...engine, kind: 'long' }, engine.bytes)), '3B9A01DC5A1000BF3030313010090103000C180F0160FF');
+
+    // ---------- Lesen ----------
+
+    let car = await open({ writable: false, running: true });
+    const list = await car.bus.modules();
+    for (const m of list.filter((x) => READABLE.includes(x.number))) {
+      const real = car.unit(m);
+      if (!real) continue;
+      const got = await car.coder.read(m);
+      if (real.hidden) {
+        eq(`Steuergerät ${hex([m.number])} lehnt ab: gemeldet, nicht geraten`, [got.kind, got.bytes, got.text, got.part, got.error], ['none', [], '', real.part, 'Das Steuergerät gibt seine Codierung auf diesem Weg nicht heraus.']);
+        continue;
+      }
+      eq(`Codierung gelesen, Steuergerät ${hex([m.number])}`, [got.kind, hex(got.bytes), got.part, got.component, got.error], [real.long ? 'long' : 'short', hex(real.coding), real.part, real.text, null]);
+    }
+    eq('Kurze Codierung siebenstellig', (await car.coder.read(DOOR)).text, '0000180');
+    const before = car.sim.requests.length;
+    const never = [];
+    for (const m of list.filter((x) => !READABLE.includes(x.number))) never.push((await car.coder.read(m)).kind);
+    eq('Motor, Bremsen, Airbag und Lenkung werden nicht angesprochen', [never.length > 3, never.every((k) => k === 'none'), car.sim.requests.length], [true, true, before]);
+    eq('Beim Lesen nichts Veränderndes gesendet', [car.sim.forbidden, car.sim.written], [[], []]);
+    eq('Kanäle ordentlich geschlossen', [car.sim.stats.unclosed, car.sim.stats.closedByModule], [0, 0]);
+    check('Nur bekannte Leseanfragen', car.sim.requests.every((r) => /^(10 89|1A 9[ABF])$/.test(r.request)), JSON.stringify(car.sim.requests));
+
+    check('1A 9A nur, wenn 1A 9B eine lange Codierung ankündigt', car.sim.requests.filter((r) => r.request === '1A 9A').every((r) => [0x08, 0x09, 0x19, 0x46].includes(r.module)));
+    eq('Nur Motor erreichbar', /Adapter/.test((await new CodingBus(Object.assign(Object.create(car.bus), { engineOnly: true })).read(COMFORT)).error), true);
+
+    let wrong = 0; let right = 0;
+    for (const options of [...[5, 15, 25, 35, 45].map((latency) => ({ latency })), ...Array.from({ length: 12 }, (_, i) => ({ drop: 0.03, seed: i + 1 }))]) {
+      try {
+        car = await open({ writable: false, ...options });
+        for (const m of [COMFORT, POWER, DOOR]) {
+          const got = await car.coder.read(m);
+          if (got.kind === 'none') continue;
+          if (hex(got.bytes) === car.value(m)) right++; else wrong++;
+        }
+      } catch (e) { /* keine Verbindung zählt nicht */ }
+    }
+    check(`Langsames Bluetooth und Störungen: nie falsch gelesen (${right} richtig)`, wrong === 0 && right > 40, `${wrong} falsch, ${right} richtig`);
+
+    // ---------- Sicherung ----------
+
+    car = await open();
+    const seen = await car.coder.read(POWER);
+    const small = await car.coder.read(DOOR);
+    const note = CODING.formatBackup(seen) + '\nNotiz dazwischen\n' + CODING.formatBackup(small).replace(/\n/g, '\r\n');
+    eq('Sicherung lesen, auch mit Text dazwischen', CODING.parseBackup(note).map((b) => [b.number, b.kind, hex(b.bytes), b.part, b.component, hex(b.workshop)]),
+      [seen, small].map((c) => [c.number, c.kind, hex(c.bytes), c.part, c.component, hex(c.workshop)]));
+    eq('Beschädigte Sicherung wird abgelehnt', [CODING.parseBackup(CODING.formatBackup(seen).replace('05800A', '05800B')).length, CODING.parseBackup(CODING.formatBackup(small).replace('Steuergerät: 42', 'Steuergerät: 52')).length, CODING.parseBackup('').length], [0, 0, 0]);
+
+    // ---------- Sperre ----------
+
+    eq('Schreiben ist abgeschaltet', CODING.WRITE_ENABLED, false);
+    eq('Der normale Leseweg in vw.js kann nicht schreiben', [[0x1a, 0x9a], [0x1a, 0x9a, 0], [0x1a, 0x90], [0x3b, 0x9a], [0x2e, 0x06], [0x31, 0xbb], [0x27, 0x03]].map(VW.isRead), [true, false, false, false, false, false, false]);
+    {
+      // Ein Adapter, der kein Simulator ist, auch wenn dahinter einer antwortet: So sieht das echte Auto für die App aus.
+      const sim = new GolfSim({ virtual: true, writable: true, running: false });
+      Object.assign(sim.modules.find((m) => m.number === 0x46), { part: INVENTED[0x46][0], coding: bytes(INVENTED[0x46][1]) });
+      const real = { clock: sim.clock, write: (t) => sim.write(t), close: () => sim.close() };
+      sim.ondata = (t) => real.ondata(t);
+      const elm = new Elm(real);
+      await elm.reset();
+      const bus = new VwBus(elm, sim.clock);
+      await bus.start();
+      const coder = new CodingBus(bus, { rules: RULES, store: { load: () => '', save() {} } });
+      const state = await coder.read(COMFORT);
+      const count = sim.commands.length;
+      const errors = [await caught(coder.change(COMFORT, { a: true })), await caught(coder.restore(COMFORT, state))];
+      eq('Am echten Adapter: Lesen geht', state.kind, 'long');
+      eq('Am echten Adapter: Ändern und Wiederherstellen gesperrt', errors.map((e) => /^Das Schreiben ist abgeschaltet/.test(e.message)), [true, true]);
+      eq('Am echten Adapter: dabei gar nichts gesendet', [sim.commands.length, sim.written], [count, []]);
+      await bus._open(COMFORT.address);
+      eq('Am echten Adapter: auch der unterste Schritt ist gesperrt', [(await caught(coder._send([0x3b, 0x9a, 0]))).message, sim.written, sim.requests.some((r) => r.request.startsWith('3B'))], ['Dieser Befehl ist hier gesperrt.', [], false]);
+    }
+
+    // ---------- Erlaubnisliste ----------
+
+    const badRules = WRITE_LIST.filter((r) => ![0x09, 0x42, 0x46, 0x52].includes(r.number) || !/^https:\/\//.test(r.source || '') || !r.id || !r.part.source.startsWith('^')
+      || !(r.bit >= 0 && r.bit < 8) || !(r.byte >= 0 && r.byte < r.length) || !['short', 'long'].includes(r.kind));
+    eq('Erlaubnisliste: nur Bordnetz, Komfort und Türen, jeder Eintrag mit Quelle', badRules.map((r) => r.id), []);
+    const keys = WRITE_LIST.map((r) => [r.id, r.number, r.part.source, r.length].join('/'));
+    eq('Erlaubnisliste: keine doppelten Einträge', keys.length, new Set(keys).size);
+    const demo = { number: 0x46, kind: 'long', part: '1K0DEMO959AK', bytes: bytes('11 00 08 40 05 7F 00') };
+    eq('Nur freigegebene Bits', ['11 00 08 40 07 7F 00', '11 00 08 40 04 7F 00', '11 00 08 40 0D 7F 00', '10 00 08 40 05 7F 00', '11 00 08 40 05 7F', '11 00 08 40 05 7F 00 00'].map((s) => CODING.changeAllowed(demo, bytes(s), RULES)), [true, true, false, false, false, false]);
+
+    // Nie freigeben: Kraftstoffpumpe, Lastmanagement, Klemme 15, Anlasser-Diagnose und alle Bytes, die Prozentwerte oder je nach Gerät etwas anderes bedeuten.
+    eq('Erlaubnisliste: keine gesperrten Stellen im Bordnetz', WRITE_LIST.filter((r) => r.number === 0x09 && (['1.2', '2.3', '3.0', '17.3'].includes(`${r.byte}.${r.bit}`) || (r.byte >= 4 && r.byte <= 16) || r.byte === 20)).map((r) => r.id), []);
+    // Codierungen, wie sie die Quellen für diese beiden Bordnetz-Steuergeräte zeigen
+    for (const [part, code, want] of [
+      ['3C0937049E', 'A3070E07000508010000000000000000000A7F4F5C', '23870D27000508010000000000000000000A7F4F5C'],
+      ['3C0937049AE', '21069E0700041500470A00000F00000000297F035C0000', 'A1869D2700041500470A00000F00000000297F035C0000'],
+    ]) {
+      const c = await open({}, (s) => Object.assign(s.modules.find((m) => m.number === 0x09), { part, coding: bytes(code) }));
+      c.coder.rules = WRITE_LIST;
+      const wish = { komfortblinken: false, 'heckwischer-rueckwaerts-intervall': true, 'heckwischer-rueckwaerts-dauer': true, 'traenenwischen-hinten': true, 'coming-home': part === '3C0937049AE' };
+      const r = await caught(c.coder.change(POWER, wish));
+      eq(`Freigegebene Stellen im Bordnetz ${part}`, [r.message, c.value(POWER)], ['kein Fehler', want]);
+      c.unit(POWER).part = '3C0937049AJ';
+      eq(`Anderes Bordnetz statt ${part}: nicht freigegeben`, [(await caught(c.coder.change(POWER, { komfortblinken: true }))).message, c.value(POWER)], ['Diese Funktion ist für dein Steuergerät nicht freigegeben.', want]);
+    }
+
+    // ---------- Funktionen: Zustand und was sich ändern würde ----------
+
+    const { LIST, look, place, TOPICS, CHANCES } = CODINGFUNCTIONS;
+    const byId = (id) => LIST.find((f) => f.id === id);
+    const reading = (number, part, code) => ({ number, kind: code.length > 6 ? 'long' : 'short', part, component: '', bytes: bytes(code), error: null });
+    const stateAt = (id, ...list) => { const s = look(byId(id), new Map(list.map((c) => [c.number, c]))); return [s.state, s.sure]; };
+
+    eq('34 Funktionen, jede mit eigener Kennung', [LIST.length, new Set(LIST.map((f) => f.id)).size], [34, 34]);
+    eq('Funktionen: jede mit Name, Thema, Einschätzung, Risiko und Quelle', LIST.filter((f) => !f.name || !TOPICS.includes(f.topic) || !CHANCES[f.chance] || !['gering', 'mittel'].includes(f.risk)
+      || !f.sources.length || f.sources.some((s) => !s.name || !/^https?:\/\/\S+$/.test(s.url))).map((f) => f.id), []);
+    const units = new Set(LIST.flatMap((f) => [f.number, ...f.spots.map((s) => s.number)]));
+    eq('Funktionen: nur Steuergeräte, die gelesen werden dürfen, nie Motor, Bremsen, Airbag, Wegfahrsperre oder Lenkung', [[...units].filter((n) => !READABLE.includes(n) || !CODINGDATA.modules.some((m) => m.number === n)), [0x01, 0x02, 0x03, 0x15, 0x16, 0x25, 0x44, 0x53].filter((n) => units.has(n))], [[], []]);
+    eq('Funktionen: jede Stelle liegt in der Codierung', LIST.filter((f) => f.spots.some((s) => s.bits.some((b) => !(b.byte >= 0 && b.byte < Math.min(...s.lengths) && b.bit >= 0 && b.bit < 8 && (b.on === 0 || b.on === 1))))).map((f) => f.id), []);
+    eq('Funktionen: gesperrte Stellen im Bordnetz kommen nicht vor', LIST.filter((f) => f.spots.some((s) => s.number === 0x09 && s.bits.some((b) => ['1.2', '2.3', '3.0', '17.3'].includes(`${b.byte}.${b.bit}`) || (b.byte >= 7 && b.byte <= 16) || b.byte === 20))).map((f) => f.id), []);
+    eq('Als belegt gilt nur Bordnetz E und AE und die Fahrertür', [...new Set(LIST.flatMap((f) => f.spots.filter((s) => s.sure).map((s) => s.part.source)))].sort(), ['^1K0959701AC$', '^3C0937049AE$', '^3C0937049E$']);
+    eq('Jede Freigabe gehört zu einer Funktion mit genau dieser Stelle', WRITE_LIST.filter((r) => { const f = byId(r.id); return !f || !f.spots.some((s) => s.sure && s.number === r.number && s.kind === r.kind && s.part.source === r.part.source && s.lengths.includes(r.length) && s.bits.length === 1 && s.bits[0].byte === r.byte && s.bits[0].bit === r.bit); }).map((r) => r.id), []);
+
+    // Die Haken, die die Quellenseiten zu ihren eigenen Beispielen zeigen
+    const pageE = reading(0x09, '3C0937049E', 'A3070E07000508010000000000000000000A7F4F5C');
+    const pageAE = reading(0x09, '3C0937049AE', '21069E0700041500470A00000F00000000297F035C0000');
+    const shown = { 'leaving-home': 'an an', 'coming-home': 'an aus', komfortblinken: 'an an', dauerfahrlicht: 'aus aus', 'heckwischer-rueckwaerts-dauer': 'aus aus', 'heckwischer-rueckwaerts-intervall': 'aus aus', 'traenenwischen-hinten': 'aus aus', 'rueckfahrlicht-heckklappe': 'aus aus', notbremsblinken: 'aus an', 'nebel-aus-bei-fernlicht': 'aus an', 'led-kennzeichen': 'aus aus', 'nebelschluss-zwei': 'aus aus' };
+    eq('Bordnetz: Zustand wie auf den Quellenseiten', Object.fromEntries(Object.keys(shown).map((id) => [id, `${stateAt(id, pageE)[0]} ${stateAt(id, pageAE)[0]}`])), shown);
+    eq('Bordnetz: belegt', Object.keys(shown).every((id) => stateAt(id, pageE)[1] && stateAt(id, pageAE)[1]), true);
+    const long30 = reading(0x09, '3C0937049AJ', 'A3070E07000508010000000000000000000A7F4F5C'.padEnd(60, '0'));
+    const wrongLength = reading(0x09, '3C0937049E', 'A3070E070005080100000000000000000A');
+    eq('Anderes Bordnetz oder andere Länge: kein Zustand, ungeprüft', [stateAt('komfortblinken', long30), stateAt('komfortblinken', wrongLength)], [[null, false], [null, false]]);
+
+    // Öffentlich gepostete Codierungen aus Golf 5, Fundstellen im Notizordner
+    const GTI = reading(0x46, '1K0959433AJ', '19C802087F2D8405485AC69010CC');
+    const GTI19 = reading(0x46, '1K0959433AR', '90900A085103087F3F00050FF008CF0650A040');
+    eq('Komfort: erkannt, aber immer ungeprüft', [stateAt('verriegeln-beim-anfahren', GTI), stateAt('entriegeln-schluessel', GTI), stateAt('nur-fahrertuer', GTI), stateAt('fenster-funk-auf', GTI), stateAt('fenster-funk-zu', GTI), stateAt('verriegeln-beim-anfahren', GTI19), stateAt('hupton-aus', GTI19)],
+      [['an', false], ['an', false], ['an', false], ['an', false], ['an', false], ['an', false], ['teilweise', false]]);
+    eq('Komfort: Regenschließen nur bei 19 Byte bekannt', [stateAt('regenschliessen', GTI)[0], stateAt('regenschliessen', GTI19)[0]], [null, 'aus']);
+    const locked = reading(0x46, '1K0959433AK', '10000820240084 0C004F01001000'.replace(' ', ''));
+    eq('Gesperrte Fernbedienung zählt als aus', stateAt('fenster-funk-auf', locked)[0], 'aus');
+    const doorLeft = reading(0x42, '1K0959701AC', '0000B4'); const doorRight = reading(0x52, '1K0959702AC', '0001B4');
+    eq('Türen: beide Seiten, Beifahrertür ungeprüft', [stateAt('fenster-automatik', doorLeft), stateAt('fenster-automatik', doorLeft, doorRight), stateAt('tuerlicht', doorLeft, doorRight), stateAt('fenster-automatik', doorLeft, reading(0x52, '1K0959702AC', '0001A4'))], [['an', true], ['an', false], ['aus', false], ['teilweise', false]]);
+    eq('Fahrertür: nur AC ist belegt, Spiegelanklappen nie', [stateAt('fenster-automatik', reading(0x42, '1K0959701P', '0000B4')), stateAt('spiegel-anklappen', doorLeft)], [['an', false], ['aus', false]]);
+    eq('Stelle in Worten', [place(byId('fenster-automatik').spots[0]), place(byId('spiegel-anklappen').spots[0]), place(byId('nebelschluss-zwei').spots[0])], ['Wert 16', 'Wert 4096', 'Byte 3 Bit 1 und Byte 4 Bit 4']);
+
+    // Was sich ändern würde
+    const change = (id, c) => look(byId(id), new Map([[c.number, c]])).parts.find((p) => p.number === c.number).change;
+    eq('Änderung in Worten', [change('komfortblinken', pageAE).text, change('komfortblinken', pageAE).on, change('tuerlicht', doorLeft).text, change('nebelschluss-zwei', pageE).text],
+      ['Es würde sich ändern: Byte 2 von 9E auf 9C. Alles andere bleibt gleich.', false, 'Die Codierung 0000180 würde zu 0000244.', 'Es würde sich ändern: Byte 3 von 07 auf 05, Byte 4 von 00 auf 10. Alles andere bleibt gleich.']);
+    eq('Nichts angeboten: Hupton einschalten und was hier nicht geht', [change('hupton-aus', reading(0x46, '1K0959433AK', '100008002400840400 4F01001000'.replace(' ', ''))), change('spiegel-anklappen', doorLeft)], [null, null]);
+    const flawed = [];
+    for (const f of LIST) {
+      for (const c of [pageE, pageAE, GTI, GTI19, locked, doorLeft, doorRight]) {
+        for (const p of look(f, new Map([[c.number, c]])).parts) {
+          if (!p.change) continue;
+          const own = new Set(p.spot.bits.map((b) => `${b.byte}.${b.bit}`));
+          const touched = c.bytes.flatMap((b, i) => [0, 1, 2, 3, 4, 5, 6, 7].filter((k) => ((b ^ p.change.bytes[i]) >> k) & 1).map((k) => `${i}.${k}`));
+          const after = lookState(f, c, p.change.bytes);
+          if (!touched.length || touched.some((t) => !own.has(t)) || after !== (p.change.on ? 'an' : 'aus')) flawed.push(`${f.id} ${c.part}: ${touched} ${after}`);
+        }
+      }
+    }
+    function lookState(f, c, b) { return look(f, new Map([[c.number, { ...c, bytes: b }]])).state; }
+    eq('Umschalten ändert nur die eigenen Bits und erreicht den gewünschten Zustand', flawed, []);
+    eq('Vorschau und Freigabe rechnen gleich', WRITE_LIST.filter((r) => { const c = r.length === 21 ? pageE : pageAE; const p = change(r.id, c); return !CODING.changeAllowed(c, p.bytes); }).map((r) => r.id), []);
+
+    // ---------- Oberfläche ----------
+
+    {
+      const page = new DOMParser().parseFromString(await (await fetch('index.html')).text(), 'text/html');
+      const box = document.importNode(page.getElementById('view-coding'), true);
+      const elapsed = [];
+      let session = { bus: null, demo: true, scanning: false };
+      let copied = '';
+      document.body.append(box);
+      box.hidden = false;
+      const env = {
+        session: () => session, exclusive: (fn) => fn(), getModules: (bus, onStep) => bus.modules(onStep),
+        moduleName: (m) => VWDATA.moduleName(m.number), copyText: (t) => { copied = t; }, errorText: OBD.errorText,
+      };
+      const view = CODINGVIEW(env);
+      const q = (s) => box.querySelector(s);
+      const states = () => Object.fromEntries([...box.querySelectorAll('.fn')].map((r) => [r.dataset.id, r.querySelector('.fn-state').textContent]));
+      const marked = () => [...box.querySelectorAll('.fn')].filter((r) => /Ungeprüft/.test(r.querySelector('summary').textContent)).map((r) => r.dataset.id);
+      view.draw();
+      eq('Ohne Auto: alle Funktionen, kein Zustand, kein Lesen', [Object.keys(states()).length, new Set(Object.values(states())).size, q('#coding-read').hidden, q('#coding-copy').hidden, q('.area-back').hidden], [34, 1, true, true, false]);
+      eq('Ohne Auto: ohne belegte Stelle als ungeprüft gekennzeichnet', marked(), LIST.filter((f) => !f.spots.some((s) => s.sure)).map((f) => f.id));
+      check('Jede Funktion zeigt Risiko und Quelle', [...box.querySelectorAll('.fn')].every((r) => /Risiko(Gering|Mittel)/.test(r.textContent) && r.querySelector('a[href^="http"][rel~="noreferrer"]')));
+
+      let car = await open({ asDemo: true, writable: false, running: true });
+      session = { ...session, bus: car.bus };
+      await view.read();
+      const now = states();
+      eq('Gelesen: Zustand je Funktion', [now.komfortblinken, now['coming-home'], now['leaving-home'], now['traenenwischen-hinten'], now['verriegeln-beim-anfahren'], now['entriegeln-schluessel'], now['fenster-automatik'], now['hupton-aus'], now.heizzeit, now.sprache], ['An', 'An', 'Aus', 'An', 'An', 'Aus', 'An', 'Teilweise an', 'Unbekannt', 'Unbekannt']);
+      check('Gelesen: Komfort und Kanäle ungeprüft, Bordnetz belegt', ['verriegeln-beim-anfahren', 'fenster-funk-auf', 'heizzeit', 'fenster-automatik'].every((id) => marked().includes(id)) && !['komfortblinken', 'coming-home'].some((id) => marked().includes(id)), marked().join(' '));
+      check('Gelesen: zeigt, was sich ändern würde', /AusschaltenEs würde sich ändern: Byte 2 von 0A auf 08\./.test(q('[data-id=komfortblinken]').textContent), q('[data-id=komfortblinken]').textContent);
+      eq('Sicherung aus der Oberfläche ist vollständig', [q('#coding-copy').hidden, (q('#coding-copy').click(), CODING.parseBackup(copied).map((b) => hex([b.number])).join(' ')), /DEMO/.test(copied), /WVW|ZZZ/.test(copied)], [false, '09 46 42 52 17 19'.split(' ').sort().join(' '), true, false]);
+      eq('Oberfläche: nur gelesen', [car.sim.written, car.sim.forbidden, car.sim.requests.filter((r) => !/^(10 89|1A 9[ABF])$/.test(r.request)).length, car.sim.stats.unclosed], [[], [], 0, 0]);
+      eq('Oberfläche: nur Knöpfe zum Lesen, Kopieren und Zurückgehen', [...box.querySelectorAll('button, input, select, textarea, form')].map((b) => b.id || b.className), ['area-back quiet', 'coding-read', 'coding-copy']);
+
+      // Fremdes Bordnetz: nichts raten
+      car = await open({ asDemo: true, writable: false }, (s) => Object.assign(s.modules.find((m) => m.number === 0x09), { part: '3C0937049AJ', text: '<img src=x onerror=alert(1)>' }));
+      session = { ...session, bus: car.bus };
+      view.reset();
+      await view.read();
+      check('Fremdes Bordnetz: unbekannt, ungeprüft, mit Begründung', states().komfortblinken === 'Unbekannt' && marked().includes('komfortblinken') && /3C0937049AJ mit 23 Byte Codierung ist die Stelle nicht bekannt/.test(q('[data-id=komfortblinken]').textContent));
+      eq('Text aus dem Auto wird nie zu HTML', box.querySelectorAll('img').length, 0);
+
+      // Trennen während des Lesens: das alte Ergebnis bleibt, Halbes zählt nicht
+      const kept = states().komfortblinken;
+      const half = view.read();
+      session = { ...session, bus: null };
+      view.stop();
+      await half;
+      view.draw();
+      eq('Getrennt während des Lesens: letztes Ergebnis bleibt sichtbar', [states().komfortblinken, q('#coding-read').hidden, q('#coding-copy').hidden, /^Gelesen am/.test(q('#coding-status').textContent)], [kept, true, false, true]);
+      session = { ...session, bus: Object.assign(Object.create(car.bus), { engineOnly: true }) };
+      view.reset();
+      view.draw();
+      eq('Nur Motor erreichbar: kein Lesen angeboten', [q('#coding-read').hidden, /nur den Motor/.test(q('#coding-status').textContent)], [true, true]);
+      box.remove();
+    }
+
+    // ---------- Ändern und Wiederherstellen im Simulator ----------
+
+    car = await open();
+    const save = car.store.save;
+    let early = null;
+    car.store.save = (all) => { early = car.sim.written.length; save(all); };
+    let done = await car.coder.change(COMFORT, { a: true });
+    eq('Lange Codierung: ein Bit eingeschaltet', [done.changed, car.value(COMFORT), done.after.text], [true, '11000840077F00', '11000840077F00']);
+    eq('Gesichert, bevor geschrieben wurde', [early, CODING.parseBackup(car.store.load()).map((b) => b.text)], [0, ['11000840057F00']]);
+    done = await car.coder.change(COMFORT, { a: false, b: true });
+    eq('Zwei Bits auf einmal, eines umgekehrt gezählt', [car.value(COMFORT), CODING.parseBackup(car.store.load()).length], ['11000840047F00', 2]);
+    done = await car.coder.change(COMFORT, { b: true });
+    eq('Schon so eingestellt: nichts geschrieben', [done.changed, car.sim.written.length], [false, 2]);
+    done = await car.coder.probe(COMFORT);
+    eq('Probelauf: unveränderte Codierung geschrieben', [done.changed, car.value(COMFORT), car.sim.written.length], [false, '11000840047F00', 3]);
+    const first = CODING.parseBackup(car.store.load())[0];
+    await car.coder.restore(COMFORT, first);
+    eq('Aus der ersten Sicherung wiederhergestellt', car.value(COMFORT), '11000840057F00');
+    await car.coder.change(DOOR, { c: true });
+    eq('Kurze Codierung geändert', [car.value(DOOR), (await car.coder.read(DOOR)).text], ['0000B5', '0000181']);
+    await car.coder.change(POWER, { d: true });
+    eq('23 Byte in mehreren Teilen', car.value(POWER), '05800A2340150000140000009400000000085C00010000');
+    eq('Sonst nichts Veränderndes', [car.sim.forbidden, car.sim.stats.unclosed, car.sim.stats.sequenceErrors, car.sim.stats.badLength], [[], 0, 0, 0]);
+    eq('Falsche Sicherung', (await caught(car.coder.restore(DOOR, first))).message, 'Die Sicherung passt nicht zu diesem Steuergerät.');
+    for (const id of ['fremd', 'lang', 'gibtsnicht']) eq(`Nicht freigegeben: ${id}`, (await caught(car.coder.change(COMFORT, { [id]: true }))).message, 'Diese Funktion ist für dein Steuergerät nicht freigegeben.');
+
+    // Vor dem Schreiben abgebrochen: nichts gesendet, nichts verändert
+    for (const [name, options, change, pattern] of [
+      ['Batterie schwach', { volts: 12.1 }, null, /^Die Batterie ist mit 12,1 V zu schwach/],
+      ['Spannung nicht messbar', { volts: null }, null, /^Die Spannung lässt sich nicht messen/],
+      ['Motor läuft', { running: true }, null, /^Der Motor läuft/],
+      ['Drehzahl nicht lesbar', {}, (s) => { s.modules.find((m) => m.number === 1).blocks = false; }, /^Die Drehzahl lässt sich nicht lesen/],
+      ['Speicher voll', {}, (s) => { s.full = true; }, /^Die Sicherung ließ sich nicht speichern/],
+      ['Zweimal verschieden gelesen', {}, (s) => {
+        const m = s.modules.find((x) => x.number === 0x46); const answer = m._answer.bind(m); let n = 0;
+        m._answer = (q) => { const r = answer(q); if (q[1] === 0x9a && n++) r[16] ^= 1; return r; };
+      }, /^Zweimal gelesen/],
+    ]) {
+      car = await open(options, change);
+      if (car.sim.full) car.store.save = () => { throw new Error('voll'); };
+      const e = await caught(car.coder.change(COMFORT, { a: true }));
+      check(`Vorher abgebrochen: ${name}`, e instanceof CodingError && e.state === 'nothing' && pattern.test(e.message) && !car.sim.written.length && car.value(COMFORT) === '11000840057F00', e.message);
+    }
+
+    // ---------- Störungen beim Schreiben ----------
+
+    const onWrite = (work) => (s) => { const m = s.modules.find((x) => x.number === 0x46); const answer = m._answer.bind(m); m._answer = (q) => (q[0] === 0x3b ? work(m, q, answer) : answer(q)); };
+    for (const [name, change, want] of [
+      ['lehnt ab', onWrite(() => [0x7f, 0x3b, 0x22]), ['nothing', '11000840057F00']],
+      ['sagt ja, speichert aber nichts', onWrite(() => [0x7b, 0x9a]), ['nothing', '11000840057F00']],
+      ['speichert etwas anderes', onWrite((m) => { m.coding = bytes('11 00 08 40 45 7F 00'); return [0x7b, 0x9a]; }), ['different', '11000840457F00']],
+    ]) {
+      car = await open({}, change);
+      const e = await caught(car.coder.change(COMFORT, { a: true }));
+      eq(`Steuergerät ${name}`, [e.state, car.value(COMFORT), !!e.backup], [...want, true]);
+      if (e.state === 'different') {
+        delete car.unit(COMFORT)._answer;
+        await car.coder.restore(COMFORT, e.backup);
+        eq('Danach aus der Sicherung wiederhergestellt', car.value(COMFORT), '11000840057F00');
+      }
+    }
+    car = await open({}, onWrite((m, q, answer) => { answer(q); m._close(true); return [0x7b, 0x9a]; }));
+    car.unit(COMFORT)._queue = function (p) { if (this.ch) GolfSim.prototype.constructor && Object.getPrototypeOf(this)._queue.call(this, p); };
+    done = await caught(car.coder.change(COMFORT, { a: true }));
+    eq('Gespeichert, aber Antwort verloren: durch neues Lesen erkannt', [done.result && done.result.changed, car.value(COMFORT)], [true, '11000840077F00']);
+
+    // Steuergerät meldet beim n-ten Teil „noch nicht bereit“ (9x statt Bx)
+    const busyAt = (n) => (s) => {
+      const m = s.modules.find((x) => x.number === 0x46); const send = m._send.bind(m); const data = m._data.bind(m);
+      let part = 0; let writing = false;
+      m._data = (kind, seq, d) => { if (d[2] === 0x3b) { writing = true; part = 0; } if (writing) part++; data(kind, seq, d); };
+      m._send = (d) => send(writing && part === n && d[0] >> 4 === 0xb ? [0x90 | (d[0] & 15)] : d);
+    };
+    car = await open({}, busyAt(2));
+    const busy = await caught(car.coder.change(COMFORT, { a: true }));
+    eq('Steuergerät mitten im Senden nicht bereit: abgebrochen, nichts geschrieben', [busy.state, car.value(COMFORT), car.sim.written.length], ['nothing', '11000840057F00', 0]);
+    car = await open({}, busyAt(4));
+    done = await caught(car.coder.change(COMFORT, { a: true }));
+    eq('Nach dem letzten Teil nicht bereit: nur einmal geschrieben', [done.result && done.result.changed, car.value(COMFORT), car.sim.written.length], [true, '11000840077F00', 1]);
+    car = await open({}, (s) => { s.modules.find((x) => x.number === 0x42).coding = bytes('80 00 B4'); });
+    eq('Oberstes Bit der kurzen Codierung gesetzt: nichts geschrieben', [(await caught(car.coder.change(DOOR, { c: true }))).state, car.sim.written.length], ['nothing', 0]);
+
+    // Alles, was am Ende gemeldet wird, muss zum wirklichen Zustand passen, und es gibt nur alt oder neu, nie halb.
+    const OLD = '05800A2340150000140000001400000000085C00010000';
+    const NEW = '05800A2340150000140000009400000000085C00010000';
+    const verdict = async (c) => {
+      const e = await caught(c.coder.change(POWER, { d: true }));
+      const now = c.value(POWER);
+      const honest = e.result ? now === NEW : e.state === 'nothing' ? now === OLD : e.state === 'unknown' && (now === OLD || now === NEW);
+      return { honest, once: c.sim.written.length <= 1, state: e.result ? 'fertig' : e.state, text: `${e.message} ${now}` };
+    };
+    let tally = {}; const lies = [];
+    for (let seed = 1; seed <= 40; seed++) {
+      let c;
+      try { c = await open({ drop: 0.04, seed }); } catch (e) { continue; }
+      const v = await verdict(c);
+      tally[v.state] = (tally[v.state] || 0) + 1;
+      if (!v.honest || !v.once) lies.push(`${seed}: ${v.text}`);
+    }
+    check(`Störungen auf dem Bus: Meldung stimmt immer (${JSON.stringify(tally)})`, !lies.length && tally.fertig > 10, lies.join(' | ') || JSON.stringify(tally));
+
+    // Bluetooth reißt nach genau n Befehlen des Schreibens ab.
+    tally = {}; lies.length = 0;
+    const ends = [];
+    for (let n = 1; n <= 9; n++) {
+      const c = await open();
+      const request = c.sim._request.bind(c.sim);
+      let left = null;
+      c.sim._request = (cmd, t) => {
+        if (left === null && /^[01][0-9A-F]00..3B/.test(cmd)) left = n;
+        const r = request(cmd, t);
+        if (left !== null && --left === 0) queueMicrotask(() => c.sim.unplug());
+        return r;
+      };
+      const v = await verdict(c);
+      ends.push(c.value(POWER) === NEW ? 'neu' : 'alt');
+      tally[v.state] = (tally[v.state] || 0) + 1;
+      if (!v.honest || !v.once) lies.push(`${n}: ${v.text}`);
+    }
+    check(`Adapter mitten im Schreiben abgezogen: nie halb geschrieben (${ends.join(' ')})`, !lies.length && tally.unknown > 5 && ends[0] === 'alt' && ends[4] === 'alt' && ends[8] === 'neu', lies.join(' | ') || JSON.stringify(tally));
+  } catch (e) { check('Testlauf', false, e.stack || e); }
+
+  lines.push('', failed ? `${failed} FEHLGESCHLAGEN` : 'Alle Tests bestanden');
+  show();
+})();
+</script>
+</html>

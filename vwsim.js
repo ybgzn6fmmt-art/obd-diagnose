@@ -9,6 +9,7 @@
   'use strict';
 
   const hex = (n, w = 2) => n.toString(16).toUpperCase().padStart(w, '0');
+  const hexes = (bytes) => bytes.map((b) => hex(b)).join('');
   const toBytes = (s) => (s.match(/../g) || []).map((b) => parseInt(b, 16));
   const chars = (s) => [...s].map((c) => c.charCodeAt(0));
   // Zeitangabe in TP 2.0: die obersten zwei Bits sind die Einheit, der Rest zählt.
@@ -26,30 +27,48 @@
   // number: Nummer wie in der Werkstatt, addr: logische Adresse auf dem Bus (absichtlich oft anders).
   // session: verlangt erst 10 89. late: antwortet hinter dem Gateway verzögert.
   // topbit: setzt das oberste Bit der Länge. noIdent: lehnt 1A mit "nicht unterstützt" ab.
+  // coding: Codierung in Bytes, long: sie wird mit 1A 9A gelesen, hidden: das Steuergerät lehnt 1A 9A ab.
+  // Die Werte sind erfunden. Bordnetz, Komfort und Türen tragen echte Teilenummern, damit der Bereich „Codieren“ in der Demo etwas erkennt.
   const MODULES = [
     { number: 0x01, addr: 0x01, part: '1K0DEMO906AA', text: 'DEMO MOTOR 1,9l TDI', dtcs: [[0x0299, 0x20], [0x0401, 0x60]], blocks: true },
     { number: 0x03, addr: 0x03, part: '1K0DEMO907AB', text: 'DEMO BREMSEN ABS', dtcs: [] },
-    { number: 0x08, addr: 0x08, part: '1K0DEMO907AC', text: 'DEMO KLIMAANLAGE', dtcs: [[787, 0x62], [792, 0x24]], late: true, topbit: true },
-    { number: 0x09, addr: 0x20, part: '1K0DEMO937AD', text: 'DEMO ZENTRALELEKTRIK', dtcs: [[978, 0x6a], [985, 0x24]], session: true, late: true },
+    { number: 0x08, addr: 0x08, part: '1K0DEMO907AC', text: 'DEMO KLIMAANLAGE', dtcs: [[787, 0x62], [792, 0x24]], late: true, topbit: true, long: true, hidden: true },
+    { number: 0x09, addr: 0x20, part: '3C0937049AE', text: 'DEMO ZENTRALELEKTRIK', dtcs: [[978, 0x6a], [985, 0x24]], session: true, late: true, long: true, coding: '85800A2300150000470A00000000000000285D075C0000' },
     { number: 0x15, addr: 0x05, part: '1K0DEMO909AE', text: 'DEMO AIRBAG', dtcs: [[588, 0x24]], session: true },
-    { number: 0x17, addr: 0x07, part: '1K0DEMO920AF', text: 'DEMO KOMBIINSTRUMENT', dtcs: [[1314, 0x24]], session: true },
-    { number: 0x19, addr: 0x1f, part: '1K0DEMO907AG', text: 'DEMO GATEWAY', dtcs: [[1304, 0x24]], gateway: true },
-    { number: 0x42, addr: 0x22, part: '1K0DEMO959AH', text: 'DEMO TUER FAHRER', dtcs: [[928, 0x60]], late: true },
+    { number: 0x17, addr: 0x07, part: '1K0DEMO920AF', text: 'DEMO KOMBIINSTRUMENT', dtcs: [[1314, 0x24]], session: true, coding: '000B0C' },
+    { number: 0x19, addr: 0x1f, part: '1K0DEMO907AG', text: 'DEMO GATEWAY', dtcs: [[1304, 0x24]], gateway: true, long: true, coding: '3F0040060001' },
+    { number: 0x42, addr: 0x22, part: '1K0959701AC', text: 'DEMO TUER FAHRER', dtcs: [[928, 0x60]], late: true, coding: '0000B4' },
     { number: 0x44, addr: 0x09, part: '1K0DEMO909AJ', text: 'DEMO LENKHILFE', dtcs: [[778, 0x25]] },
-    { number: 0x46, addr: 0x21, part: '1K0DEMO959AK', text: 'DEMO KOMFORTSYSTEM', dtcs: [], session: true, late: true },
-    { number: 0x52, addr: 0x23, part: '1K0DEMO959AL', text: 'DEMO TUER BEIFAHRER', dtcs: [[929, 0x24]], late: true },
+    { number: 0x46, addr: 0x21, part: '1K0959433AK', text: 'DEMO KOMFORTSYSTEM', dtcs: [], session: true, late: true, long: true, coding: '100008002400840C004F01001000' },
+    { number: 0x52, addr: 0x23, part: '1K0959702AC', text: 'DEMO TUER BEIFAHRER', dtcs: [[929, 0x24]], late: true, coding: '0001B4' },
     { number: 0x56, addr: 0x56, part: '1K0DEMO035AM', text: 'DEMO RADIO', dtcs: [], late: true, noIdent: true },
   ];
+
+  // Für Stellgliedtest, Grundeinstellung und Anpassung, nur mit { workshop: true }. Reihenfolge und Werte sind erfunden.
+  // parts: Bauteilnummer und, wenn vorhanden, eine Rückmeldung (Formel, a, b). groups: Felder nach dem Einschalten.
+  const WORK = {
+    0x01: { parts: [[1265], [1262], [0x3103], [1266]], groups: { 35: [[6, 100, 120], [47, 1, 128], [37, 0, 0], [37, 0, 0]] } },
+    0x08: { parts: [[1809, [23, 100, 128]], [716, [23, 100, 200]], [1272], [1273]], groups: { 1: [[37, 0, 1], [37, 0, 0], [37, 0, 0], [37, 0, 0]] } },
+    0x09: { parts: [[153], [1259], [1500]] },
+    0x17: { parts: [[1501], [1502]], channels: { 2: 1, 40: 118, 41: 212, 42: 150, 43: 150, 44: 365, 45: 1, 46: 0, 47: 0, 48: 0, 49: 0 } },
+    0x42: { parts: [[2188, [33, 100, 100]], [1482]] },
+    0x46: { parts: [[1134]] },
+  };
+  const END = [0x03, 0x03, 0x04, 0xab, 0xff];
 
   // Nur im Verzeichnis des Gateways: nicht verbaut (Status 0), nicht erreichbar, und die Eigenheit,
   // dass die Nummern 00 und 04 mit der Adresse 13 gemeldet werden, obwohl es sie nicht gibt.
   const LISTED_ONLY = [[0x00, 0x13, 0x01], [0x04, 0x13, 0x01], [0x02, 0x02, 0x00], [0x16, 0x2c, 0x00], [0x76, 0x2a, 0x18]];
 
+  const WORKSHOP = [0x01, 0x81, 0xc8, 0xf6, 0x30, 0x39]; // erfundene Werkstatt 12345, Importeur 123, Gerät 12345
+  const SOFTWARE = '0001';
+
   // ---------- Ein Steuergerät mit TP 2.0 und KWP2000 ----------
 
   class Module {
     constructor(sim, def) {
-      Object.assign(this, def);
+      const { parts = [], groups = {}, channels = {} } = WORK[def.number] || {};
+      Object.assign(this, def, { coding: toBytes(def.coding || '000000'), parts, groups, channels: { ...channels }, routine: null, finished: false });
       this.sim = sim;
       this.ch = null;
     }
@@ -203,6 +222,11 @@
     _answer(q) {
       const [sid, p] = q;
       const refuse = (code) => [0x7f, sid, code];
+      if (sid === 0x3b && this.sim.opt.writable) return this._write(q) || refuse(0x31);
+      if (this.sim.opt.workshop && [0x14, 0x31, 0x32].includes(sid)) {
+        const answer = this.ch.session ? this._work(q) : 0x80;
+        return typeof answer === 'number' ? refuse(answer) : answer;
+      }
       if (CHANGING.has(sid) || (sid === 0x10 && p !== 0x89)) {
         this.sim.forbidden.push({ module: this.number, request: q.map((b) => hex(b)).join(' ') });
         return refuse(0x11);
@@ -213,7 +237,8 @@
       if (sid === 0x1a && p === 0x9f && this.gateway) return this.sim.opt.gatewayList ? this._list() : refuse(0x12);
       if (this.session && !this.ch.session) return refuse(0x80);
       if (sid === 0x1a) {
-        if (p === 0x9b) return [0x5a, 0x9b, ...chars(this.part.padEnd(12).slice(0, 12) + '0001'), 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, ...chars(this.text.padEnd(24))];
+        if (p === 0x9b) return [0x5a, 0x9b, ...chars(this.part.padEnd(12).slice(0, 12) + SOFTWARE), ...(this.long ? [0x10, 0, 0, 0] : [3, ...this.coding]), ...WORKSHOP, ...chars(this.text.padEnd(24))];
+        if (p === 0x9a && this.long && !this.hidden) return [0x5a, 0x9a, ...this._codingRecord(this.coding)];
         if (p === 0x91) return [0x5a, 0x91, this.part.length + 1, ...chars(this.part), 0xff];
         return refuse(0x12);
       }
@@ -223,6 +248,103 @@
       }
       const fields = this.blocks && q.length === 2 && this.sim._block(p);
       return fields ? [0x61, p, ...fields.flat()] : refuse(0x12);
+    }
+
+    _codingRecord(coding) {
+      return [...WORKSHOP, ...chars(SOFTWARE), ...(this.long ? [0x10, coding.length + 1, ...coding, 0xff] : [3, ...coding])];
+    }
+
+    // Codierung schreiben, nur mit { writable: true }. Alles um die Codierung herum muss stimmen, sonst wird abgelehnt.
+    _write(q) {
+      const start = this.long ? 14 : 13;
+      const coding = q.slice(start, start + this.coding.length);
+      if (this.noIdent || this.hidden || !this.ch.session || hexes([0x3b, 0x9a, ...this._codingRecord(coding)]) !== hexes(q)) return null;
+      this.sim.written.push({ module: this.number, coding: hexes(coding) });
+      this.coding = coding;
+      return [0x7b, 0x9a];
+    }
+
+    // Dienste 14, 31 und 32. Liefert die Antwort oder den Ablehnungsgrund als Zahl.
+    // Eine laufende Funktion endet nur mit 32 B8, nicht mit dem Kanal: Vom echten Auto ist nichts anderes belegt.
+    _work(q) {
+      const { sim } = this;
+      const [sid, step, f1, f2, ...data] = q;
+      if (sid === 0x14) {
+        if (q.length !== 3 || step !== 0xff || f1 !== 0) return 0x12;
+        this.dtcs = this.dtcs.filter(([, status]) => ((status >> 5) & 3) !== 1); // was noch vorhanden ist, kommt sofort wieder
+        sim.work.push({ module: this.number, did: 'gelöscht' });
+        return [0x54, 0xff, 0x00];
+      }
+      const kind = f1 === 0x01 ? { 2: 'test', 3: 'adapt' }[f2] : f1 === 0x00 ? 'basic' : null;
+      const has = { test: this.parts.length, adapt: Object.keys(this.channels).length, basic: this.groups[f2] }[kind];
+      if (!has) return 0x12;
+      const r = this.routine;
+      const same = r && r.f1 === f1 && r.f2 === f2;
+      const ok = (...rest) => [sid + 0x40, step, f1, f2, ...rest];
+      if (sid === 0x32) {
+        if (step !== 0xb8 || !same) return 0x22;
+        this.routine = null;
+        sim.work.push({ module: this.number, did: 'beendet', kind, ms: Math.round(sim.time - r.at) });
+        return ok(0x62);
+      }
+      if (step === 0xb8) {
+        if (r || (sim.opt.running && kind !== 'adapt') || (kind === 'test' && sim.opt.testOnce && this.finished)) return 0x22;
+        this.routine = { kind, f1, f2, at: sim.time, on: false, i: 0, channel: null, value: null, asked: 0, saved: false };
+        if (kind === 'test') this.finished = true;
+        sim.work.push({ module: this.number, did: 'gestartet', kind });
+        return ok();
+      }
+      if (!same) return 0x22;
+      if (step === 0xba) return ok(...this._workState(r));
+      if (step === 0xb9) return this._workStep(r, data) || ok();
+      if (step === 0xbb && kind === 'adapt' && data.length === 8) {
+        if (r.value === null || data[0] * 256 + data[1] !== r.value || !data.slice(2).some(Boolean)) return 0x22;
+        this.channels[r.channel] = r.value;
+        r.saved = true;
+        r.asked = 0;
+        sim.adapted.push({ module: this.number, channel: r.channel, value: r.value });
+        return ok();
+      }
+      return 0x12;
+    }
+
+    // Weiterschalten, Kanal wählen, Wert testen oder einschalten. Liefert einen Ablehnungsgrund oder nichts.
+    _workStep(r, data) {
+      if (r.kind === 'test') {
+        if (r.i >= this.parts.length) return 0x22;
+        // testSteps 2: erst einschalten, dann weiter. 1: jeder Schritt bringt gleich das nächste Bauteil.
+        if (this.sim.opt.testSteps === 2 && !r.on) r.on = true;
+        else {
+          r.i++;
+          r.on = this.sim.opt.testSteps === 1 && r.i < this.parts.length;
+        }
+        return 0;
+      }
+      if (r.kind === 'basic') { r.on = true; return 0; }
+      if (data.length === 1 && r.channel === null) {
+        if (!(data[0] in this.channels)) return 0x31;
+        r.channel = data[0];
+      } else if (data.length === 2 && r.channel !== null) r.value = data[0] * 256 + data[1];
+      else return 0x22;
+      r.asked = 0;
+      return 0;
+    }
+
+    _workState(r) {
+      if (r.kind === 'test') {
+        const part = this.parts[r.i];
+        if (!part) return END;
+        const [code, back] = part;
+        if (r.named !== r.i && this.sim.opt.testSteps === 1) { // läuft schon, nennt aber zuerst seinen Namen
+          r.named = r.i;
+          return [0x03, 0x03, code >> 8, code & 255, 0xff];
+        }
+        return r.on && back ? [0x02, ...back] : [0x03, 0x03, code >> 8, code & 255, 0xff];
+      }
+      if (r.kind === 'basic') return [r.on ? 0x06 : 0x04, ...this.groups[r.f2].flat()];
+      if (r.channel === null || r.asked++ < 1) return [0x81]; // das Ergebnis dauert einen Moment
+      const value = r.value === null ? this.channels[r.channel] : r.value;
+      return [r.saved ? 0x05 : 0x82, 0x03, value >> 8, value & 255, 0xff];
     }
 
     _list() {
@@ -254,6 +376,12 @@
         gatewayList: true,  // false: Verzeichnis wird verweigert, es muss gesucht werden
         idleClose: 2000,    // ms ohne Verkehr, bis ein Steuergerät den Kanal schließt
         virtual: false,     // true: nicht wirklich warten
+        workshop: false,    // true: Stellgliedtest, Grundeinstellung, Anpassung und Löschen gehen. Für Demo und Tests
+        testSteps: 2,       // Schritte je Bauteil im Stellgliedtest, die Quellen widersprechen sich
+        testOnce: false,    // true: nach einem Durchlauf erst wieder nach Zündung aus und an
+        writable: false,    // true: Codierungen lassen sich mit 3B 9A ändern. Nur für Tests, die Demo bleibt gesperrt
+        running: true,      // false: Zündung an, Motor aus
+        idle: false,        // true: Motor bleibt im Leerlauf
         many: false,        // true: 40 Fehler in der Zentralelektrik, für lange Antworten
         // Adapter, der sich bei einer CAN-Anfrage aufhängt und kein '>' mehr schickt:
         // 'count': mit Antwortzähler, 'v1': solange ATV1 gilt (ATSPB geht), 'can': immer, 'noack': wenn niemand bestätigt
@@ -267,6 +395,9 @@
       this.modules = MODULES.map((def) => new Module(this, def));
       if (this.opt.many) this.modules.find((m) => m.number === 0x09).dtcs = Array.from({ length: 40 }, (_, i) => [1490 + i, i % 3 ? 0x24 : 0x6a]);
       this.forbidden = [];  // jede Anfrage, die etwas verändert hätte
+      this.written = [];    // jede geschriebene Codierung, nur mit writable
+      this.work = [];       // was mit workshop gestartet, beendet und gelöscht wurde
+      this.adapted = [];    // jeder gespeicherte Kanal, nur mit workshop
       this.requests = [];   // jede vollständige KWP2000-Anfrage
       this.frames = [];     // Busmitschnitt, begrenzt
       this.commands = [];   // Befehle an den Adapter, begrenzt
@@ -284,6 +415,9 @@
       this.obd = { stored: [0x02, 0x99], waiting: [0x04, 0x01] };
       this._reset();
     }
+
+    // Steuergeräte, in denen gerade noch etwas läuft. Muss am Ende jedes Vorgangs leer sein.
+    get busy() { return this.modules.filter((m) => m.routine).map((m) => m.number); }
 
     // ---------- Schnittstelle wie BleTransport ----------
 
@@ -758,9 +892,9 @@
 
     _engine() {
       const t = this.time / 1000;
-      const gas = Math.max(0, Math.sin(t / 3)) ** 2;
+      const gas = this.opt.running && !this.opt.idle ? Math.max(0, Math.sin(t / 3)) ** 2 : 0;
       return {
-        rpm: 840 + gas * 1500 + 8 * Math.sin(t * 5), load: 18 + gas * 60, coolant: Math.min(90, 60 + t / 5),
+        rpm: this.opt.running ? 840 + gas * 1500 + 8 * Math.sin(t * 5) : 0, load: 18 + gas * 60, coolant: this.opt.idle ? 88 : Math.min(90, 60 + t / 5),
         boostTarget: 1010 + gas * 900, boost: 1005 + gas * 780, fuel: 5 + gas * 25, air: 260 + gas * 420, airTarget: 270 + gas * 430, egr: 60 - gas * 50, t,
       };
     }
@@ -777,8 +911,13 @@
       return {
         1: [rpm, [39, 100, byte((v.fuel * 256) / 100)], [30, 12, byte(4 + v.fuel / 4)], [26, 50, byte(50 + v.coolant)]],
         3: [rpm, air(v.airTarget), air(v.air), percent(v.egr)],
+        4: [rpm, [27, 100, byte(126 + v.fuel / 8)], [30, 12, byte(4 + v.fuel / 4)], [34, 10, 133]],
+        7: [[26, 50, 62], [26, 50, 61], [26, 50, 71], [26, 50, byte(50 + v.coolant)]],
         11: [rpm, mbar(v.boostTarget), mbar(v.boost), percent(35 + v.load / 3)],
         13: [balance(0.2 * Math.sin(v.t)), balance(-0.3), balance(0.4 + 0.1 * Math.sin(v.t * 2)), balance(-0.25)],
+        17: [[16, 255, 0], [16, 255, 0], [16, 255, 4], [16, 255, 0]],
+        18: [[54, 0, 0], [54, 0, 0], [54, 0, 0], [54, 0, 0]],
+        23: [[28, 100, 112], [28, 100, 91], [28, 100, 104], [28, 100, 126]],
       }[n];
     }
   }

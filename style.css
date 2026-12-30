@@ -35,10 +35,17 @@ button {
 }
 button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
 button:disabled { opacity: .5; }
-#view-start > button, #engine-only, #clear, dialog button, .copy-log, #scan, #scan-stop, #copy-report, #block-retry { display: block; width: 100%; margin-top: 10px; }
+#view-start > button, #engine-only, #clear, dialog button, .copy-log, .share-log, #scan, #scan-stop, #copy-report, #block-retry { display: block; width: 100%; margin-top: 10px; }
 .main { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .quiet { border: 0; color: var(--accent); min-height: 44px; padding: 8px 0; white-space: nowrap; }
 .danger { color: var(--bad); border-color: currentColor; }
+
+#old-log { margin-top: 26px; }
+#old-log h3 { margin: 0; font-size: 17px; }
+#old-log .hint { margin: 4px 0 0; }
+#trouble { margin-top: 26px; border-top: 1px solid var(--line); padding-top: 6px; }
+#mark-box { scroll-margin-bottom: calc(96px + env(safe-area-inset-bottom)); }
+#mark-box p { margin: 0; }
 
 #help { margin-top: 26px; }
 #help h3 { margin: 0 0 8px; font-size: 17px; }
@@ -69,6 +76,10 @@ button:disabled { opacity: .5; }
 .tile.text svg, .tile.text .range { display: none; }
 .tile.long .num { font-size: 21px; white-space: normal; overflow-wrap: anywhere; }
 .tile .range { color: var(--soft); font-size: 13px; font-variant-numeric: tabular-nums; }
+#block-tiles .name { flex: none; }
+.tile .target { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); font-size: 13px; color: var(--soft); }
+.tile .target > * { display: block; }
+.tile .target b { color: var(--ink); font-size: 15px; }
 
 #picker { background: var(--panel); border-radius: 10px; padding: 4px 14px; margin-bottom: 14px; }
 #picker label { display: flex; align-items: center; gap: 12px; min-height: 46px; }
@@ -85,7 +96,7 @@ nav {
   position: fixed; inset: auto 0 0; background: var(--panel); border-top: 1px solid var(--line);
   display: flex; justify-content: center; padding-bottom: env(safe-area-inset-bottom);
 }
-nav button { flex: 1; max-width: 250px; border: 0; border-radius: 0; min-height: 58px; padding: 8px 4px; font-size: 15px; color: var(--soft); }
+nav button { flex: 1; max-width: 250px; border: 0; border-radius: 0; min-height: 58px; padding: 8px 2px; font-size: clamp(12px, 3.7vw, 15px); color: var(--soft); }
 nav button[aria-current] { color: var(--accent); box-shadow: inset 0 3px var(--accent); }
 nav button:focus-visible { outline-offset: -4px; }
 
@@ -151,6 +162,112 @@ select:disabled { opacity: .6; }
 #block-note { margin: 0 0 14px; }
 #block-retry { margin: 0 0 14px; }
 #view-car .copy-log, #view-adapter .copy-log { margin-top: 18px; }
+
+/* Zuschaltbare Bereiche */
+.area { display: block; width: 100%; margin-top: 10px; padding: 13px 14px; text-align: left; background: var(--panel); }
+.area b, .area span { display: block; }
+.area span { font-size: 15px; font-weight: 400; }
+
+/* VW: Turbo und Motor */
+#view-turbo h3 { margin: 26px 0 8px; font-size: 17px; }
+#view-turbo .note { margin: 0 0 14px; }
+#view-turbo .note h3 { margin: 0 0 4px; }
+#view-turbo .note p { margin: 6px 0 0; }
+#view-turbo .wide { display: block; width: 100%; margin-top: 10px; }
+#view-turbo svg { display: block; width: 100%; height: 190px; background: var(--panel); border-radius: 10px; }
+#view-turbo polyline { fill: none; stroke-width: 3; stroke-linejoin: round; }
+#view-turbo text { fill: var(--soft); font-size: 13px; }
+#view-turbo .grid { stroke: var(--line); stroke-width: 1; }
+#view-turbo .is { stroke: var(--accent); }
+#view-turbo .want { stroke: var(--soft); stroke-dasharray: 6 5; stroke-width: 2; }
+.turbo-key { display: flex; gap: 20px; margin: 0 0 8px; font-size: 15px; }
+.turbo-key span::before { content: ""; display: inline-block; width: 24px; margin-right: 8px; vertical-align: middle; border-top: 3px solid var(--accent); }
+.turbo-key .want::before { border-top: 2px dashed var(--soft); }
+
+/* VW: Codieren */
+#view-coding h3 { font-size: 17px; }
+#view-coding > h3 { margin: 26px 0 6px; }
+#view-coding .note h3 { margin: 0 0 4px; }
+#view-coding .note p { margin: 0; }
+#coding-status { margin: 14px 0; }
+#coding-read, #coding-copy { display: block; width: 100%; margin-top: 10px; }
+#coding-functions h3 { margin: 26px 0 8px; }
+#coding-units { margin-top: 8px; }
+.fn-group { background: var(--panel); border-radius: 10px; }
+.fn + .fn { border-top: 1px solid var(--line); }
+.fn summary { display: flex; justify-content: space-between; gap: 12px; padding: 12px 14px; cursor: pointer; list-style: none; }
+.fn summary::-webkit-details-marker { display: none; }
+.fn summary:focus-visible { outline: 3px solid var(--accent); outline-offset: -3px; border-radius: 10px; }
+.fn-title { min-width: 0; }
+.fn-title b, .fn-title span { display: block; }
+.fn-title b { font-weight: 600; }
+.fn-title span { font-size: 15px; }
+.fn-title .warn { font-weight: 600; }
+.fn-state { flex: none; font-weight: 600; font-size: 15px; color: var(--soft); }
+.fn-state.on { color: var(--accent); }
+.fn-state::after { content: ""; display: inline-block; width: 7px; height: 7px; margin: 0 2px 3px 9px; border: solid var(--soft); border-width: 0 2px 2px 0; transform: rotate(45deg); }
+.fn[open] .fn-state::after { transform: rotate(-135deg); margin-bottom: -1px; }
+.fn dl { margin: 0; padding: 0 14px 12px; background: none; }
+.fn dl div, .fn dl div + div { padding: 5px 0; border: 0; }
+.fn dd { font-weight: 400; }
+.fn dd p { margin: 0; }
+.fn a { color: var(--accent); display: inline-block; padding: 5px 0; }
+.coding-text { font: 15px/1.4 ui-monospace, Consolas, monospace; }
+#coding-never { margin: 0; padding-left: 1.2em; }
+
+/* VW: Service */
+#view-service h3 { margin: 26px 0 8px; font-size: 17px; }
+#view-service .note { margin-top: 10px; }
+#view-service .note h3 { margin: 0 0 4px; }
+#view-service .note p { margin: 0; }
+#view-service .note p + p { margin-top: 6px; }
+#view-service .wide { display: block; width: 100%; margin-top: 10px; overflow-wrap: anywhere; }
+#view-service .action { padding: 2px 14px 12px; }
+#view-service .action p { margin: 10px 0 0; }
+#view-service .action label { display: block; margin: 10px 0 4px; color: var(--soft); font-size: 15px; }
+#view-service .done { font-weight: 600; }
+#view-service .good { color: var(--accent); }
+#view-service .locked { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+#view-service .locked p { margin: 2px 0 0; }
+#view-service .rows { list-style: none; margin: 14px 0 0; padding: 0; }
+#view-service .rows li { margin: 0; padding: 10px 0; border-top: 1px solid var(--line); }
+#view-service .rows .head { display: flex; justify-content: space-between; gap: 12px; }
+#view-service .rows p { margin: 2px 0 0; }
+#view-service .rows .soft { font-size: 15px; }
+#view-service .values { margin-top: 10px; padding: 0; }
+#view-service .values div { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 7px 0; }
+#view-service .values dd { flex: none; }
+#view-service .fn dd p + p { margin-top: 6px; }
+#view-service .fn ol { margin: 0; padding-left: 1.3em; }
+#view-service progress { margin: 14px 0; }
+#view-service .left { font-size: 32px; font-weight: 600; line-height: 1.2; font-variant-numeric: tabular-nums; }
+#view-service .stop { min-height: 76px; margin-top: 18px; font-size: 20px; }
+
+/* VW: Stellgliedtest */
+#view-actuators h3 { margin: 26px 0 8px; font-size: 17px; }
+#view-actuators #actuators .row { margin: 0; }
+#view-actuators #actuators .row h3 { margin: 10px 0; font-size: 21px; }
+#view-actuators .note { margin: 14px 0; }
+#view-actuators .note h3 { margin: 0 0 4px; }
+#view-actuators .note p { margin: 0; }
+#view-actuators .note p + p { margin-top: 6px; }
+#view-actuators ul { margin: 0; padding-left: 1.2em; }
+#view-actuators .module ul { padding: 0; margin-top: 10px; }
+#view-actuators .act-wide { display: block; width: 100%; margin-top: 10px; }
+#view-actuators .act-found { color: var(--accent); font-weight: 600; }
+#view-actuators .act-danger { border: 2px solid var(--bad); }
+#view-actuators .act-danger h3 { color: var(--bad); }
+#view-actuators .act-confirm { display: flex; gap: 12px; align-items: flex-start; font-weight: 600; cursor: pointer; }
+#view-actuators .act-confirm input { width: 26px; height: 26px; margin: 0; flex: none; accent-color: var(--accent); }
+#view-actuators .act-watch { margin: 0; font-weight: 600; }
+#view-actuators .act-name { font-size: 26px; font-weight: 600; line-height: 1.2; overflow-wrap: anywhere; }
+#view-actuators .act-answers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+#view-actuators .act-answers button { padding: 8px 4px; font-size: 15px; line-height: 1.25; }
+#view-actuators [aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+#view-actuators .act-bar { position: sticky; bottom: calc(58px + env(safe-area-inset-bottom)); display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding: 10px 0; background: var(--bg); }
+#view-actuators .act-bar button { min-height: 64px; font-size: 19px; }
+#view-actuators .act-bar p { grid-column: 1 / -1; margin: 0; font-size: 15px; }
+#view-actuators .act-stop { background: var(--bad); border-color: var(--bad); color: var(--bg); }
 
 textarea {
   width: 100%; font: 13px/1.4 ui-monospace, Consolas, monospace; color: var(--ink); background: var(--bg);

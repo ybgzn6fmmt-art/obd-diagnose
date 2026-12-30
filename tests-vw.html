@@ -6,6 +6,7 @@
 <script src="obd.js"></script>
 <script src="codes.js"></script>
 <script src="vwdata.js"></script>
+<script src="vwtargets.js"></script>
 <script src="vw.js"></script>
 <script src="vwsim.js"></script>
 <script>
@@ -114,6 +115,30 @@
     setTimeout(() => car.sim.unplug(), 0);
     eq('Adapter abgezogen', await message(pulled), 'Verbindung zum Adapter getrennt.');
 
+    // Zündung geht während der Suche aus: Dann ist nicht plötzlich jede Adresse ein Steuergerät.
+    const search = async (from, to) => {
+      car = await open({ gatewayList: false });
+      await car.bus.start();
+      let step = 0;
+      return car.bus.modules(() => { step++; car.sim.opt.ignition = !(step >= from && step < to); });
+    };
+    const found = (await search(999, 999)).length;
+    for (const from of [1, 40]) eq(`Zündung aus während der Suche, ab Schritt ${from}`, await message(search(from, 9999)), 'Keine Verbindung zum Datenbus. Ist die Zündung an und sitzt der Adapter fest?');
+    eq('Kurze Störung während der Suche: Liste stimmt trotzdem', (await search(40, 41)).length, found);
+
+    // Namen und Sollwerte der Messwertfelder
+    const units = new Set(Array.from({ length: 83 }, (_, i) => VWDATA.blockValue(i + 1, 1, 1).unit));
+    const named = Object.entries(VWTARGETS.MODULES).flatMap(([m, blocks]) => Object.entries(blocks).flatMap(([b, fields]) => fields.map((f, i) => ({ m: Number(m), b: Number(b), i, f }))));
+    const real = named.filter((x) => x.f);
+    eq('Sollwerte: höchstens vier Felder, nur Einheiten, die es gibt', named.filter((x) => x.i > 3 || (x.f && ![].concat(x.f.unit).every((u) => units.has(u)))).map((x) => [x.b, x.i]), []);
+    eq('Sollwerte: Name, Bedingung und Text immer da, ohne Gedanken- und Bis-Striche', real.filter((x) => !x.f.name || x.f.targets.some((t) => !t.when || !t.text || typeof t.own !== 'boolean') || /[–—!]/.test(JSON.stringify(x.f))).map((x) => [x.b, x.i]), []);
+    eq('Sollwerte: nur bei passender Einheit', [VWTARGETS.find(1, 11, 2, 'mbar').name, VWTARGETS.find(1, 11, 2, 'bar'), VWTARGETS.find(1, 11, 9, 'mbar'), VWTARGETS.find(1, 200, 0, ''), VWTARGETS.find(null, 1, 0, 'U/min'), VWTARGETS.find(1, 3, 3, '%').targets.length], ['Ladedruck, Istwert', null, null, null, null, 3]);
+    eq('Sollwerte: nur Klimaanlage und Verbrauch stammen ausschließlich von verwandten Autos', [...new Set(real.filter((x) => x.f.targets.length && x.f.targets.every((t) => !t.own)).map((x) => x.m + '.' + x.b))], ['1.15', '8.2', '8.3', '8.6']);
+    // Liegen die Sollwerte in der Demo im Leerlauf ungefähr dort, wo die Anzeige sie nennt?
+    const idling = new GolfSim({ virtual: true, idle: true });
+    const missing = [1, 3, 4, 7, 11, 13, 18, 23].flatMap((b) => (idling._block(b) || []).map((f, i) => (VWTARGETS.find(1, b, i, VWDATA.blockValue(...f).unit) ? null : `${b}.${i + 1}`))).filter((x) => x && x !== '7.2'); // unbenutztes Feld
+    eq('Sollwerte: Einheiten der Demo passen', missing, []);
+
     const steps = [];
     car = await open();
     await car.elm.connectObd((t) => steps.push(t));
@@ -123,10 +148,11 @@
     car = await open({ kline: 'none' });
     check('Standard-OBD2 ohne Antwort', /^Das Auto antwortet nicht über Standard-OBD2/.test(await message(car.elm.connectObd())));
 
-    for (const p of [[0x14, 0xff, 0x00], [0x2e, 0x01], [0x3b, 0x9a], [0x27, 0x03], [0x31, 0xb8], [0x10, 0x85], [0x18, 0x02, 0x00, 0x00]]) {
+    for (const p of [[0x14, 0xff, 0x00], [0x2e, 0x01], [0x2e, 0x06], [0x3b, 0x9a], [0x3b, 0x9b], [0x27, 0x03], [0x31, 0xb8], [0x31, 0xbb], [0x10, 0x85], [0x18, 0x02, 0x00, 0x00], [0x1a, 0x90], [0x1a, 0x9a, 0x00]]) {
       if (VW.isRead(p)) check('Schreibschutz', false, p.join(' '));
     }
     check('Schreibschutz', !VW.isRead([0x14, 0xff, 0x00]));
+    eq('Lange Codierung darf gelesen, aber nicht geschrieben werden', [VW.isRead([0x1a, 0x9a]), VW.isRead([0x3b, 0x9a])], [true, false]);
     eq('Code des Motors', VWDATA.describe(1, 0x0299).code, 'P0299');
     eq('Code des Airbags', VWDATA.describe(0x15, 588).code, '00588');
     eq('Fehler sporadisch und vorhanden', [VWDATA.faultType(0x24).sporadic, VWDATA.faultType(0x64).sporadic], [true, false]);

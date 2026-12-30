@@ -161,6 +161,10 @@
       this.naps = 0; // so oft hat der Adapter seine Einstellungen im Schlaf verloren
       this.timeScale = 1; // Tests verkürzen damit alle Wartezeiten
       this.log = [];
+      this.onnote = null; // bekommt jede Zeile des Protokolls mit ihrer Uhrzeit
+      this.held = null; // beim gleichmäßigen Lesen: die letzten Zeilen, die nur bei einem Fehler ins Protokoll kommen
+      this.left = 0;
+      this.rounds = 0;
       this.started = Date.now();
       transport.ondata = (text) => this._receive(text);
       transport.onclose = () => this._closed('Verbindung zum Adapter getrennt.');
@@ -178,6 +182,7 @@
     _closed(reason) {
       if (this.closed) return;
       this.closed = true;
+      this.note('Ende: ' + reason);
       if (this.pending) this.pending.reject(new Error(reason));
       if (this.onclose) this.onclose(reason);
     }
@@ -188,8 +193,48 @@
     }
 
     _note(line) {
-      this.log.push(`${((Date.now() - this.started) / 1000).toFixed(2)} ${line}`);
-      if (this.log.length > 6000) this.log.splice(0, 1000);
+      if (/^[!~#]|^<.*(ERROR|STOPPED|FULL|UNABLE|\?)/.test(line)) this.unsettled();
+      if (this.held) this.held.push([line, Date.now()]);
+      else this._log(line);
+    }
+
+    _log(line, at = Date.now()) {
+      this.log.push(`${((at - this.started) / 1000).toFixed(2)} ${line}`);
+      if (this.log.length > 6000) this.log.splice(2000, 1000); // der Verbindungsaufbau am Anfang bleibt
+      if (this.onnote) this.onnote(line, at);
+    }
+
+    // Messwerte laufen viele Male je Sekunde ein. Nach 10 fehlerfreien Runden kommen nur noch Stichproben ins Protokoll.
+    // Geht etwas schief, stehen die letzten 80 Zeilen davor vollständig da.
+    settled() {
+      if (++this.rounds <= 10) return;
+      if (!this.held) {
+        this._log('# Läuft gleichmäßig, ab hier nur Stichproben');
+        this.held = [];
+        return;
+      }
+      const sample = this.rounds % 50 === 0;
+      const extra = this.held.length - (sample ? 8 : 80);
+      if (extra > 0) {
+        this.held.splice(0, extra);
+        this.left += extra;
+      }
+      if (!sample) return;
+      this._spill();
+      this.held = [];
+    }
+
+    _spill() {
+      if (this.left) this._log(`# ${this.left} Zeilen ohne Auffälligkeit ausgelassen`);
+      for (const [line, at] of this.held) this._log(line, at);
+      this.held = null;
+      this.left = 0;
+    }
+
+    // Ein Fehler oder etwas Neues: ab hier wieder alles aufzeichnen.
+    unsettled() {
+      if (this.held) this._spill();
+      this.rounds = 0;
     }
 
     note(text) { this._note('# ' + text); }
@@ -421,7 +466,12 @@
     }
 
     async value(def) {
-      const d = (await this.pid(def.pid)).find((x) => x.length >= def.len);
+      let d;
+      try { d = (await this.pid(def.pid)).find((x) => x.length >= def.len); } catch (e) {
+        this.unsettled();
+        throw e;
+      }
+      this.settled();
       return d ? def.calc(d) : null;
     }
 
@@ -587,6 +637,7 @@
           const transport = new BleTransport(device, input, output);
           const result = await answers(transport);
           note(`ATI an ${output.uuid || '?'}: ${result}`);
+          if (result === 'ok') note(`Senden ${output.properties.write ? 'mit' : 'ohne'} Bestätigung, Empfang über ${input.uuid || '?'}`);
           if (result === 'ok') return { transport };
           transport.release();
           if (result.startsWith('abgelehnt')) refuse(result);
@@ -604,6 +655,7 @@
     const note = (text) => {
       if (text.startsWith('Dienst') && bleLog.some((l) => l.endsWith(text))) return; // bei jedem Durchgang gleich
       bleLog.push(`${((Date.now() - started) / 1000).toFixed(2)} # Bluetooth: ${text}`);
+      if (bleLog.onnote) bleLog.onnote(`# Bluetooth: ${text}`);
     };
     onStep('Adapter in der Liste auswählen …');
     let device;

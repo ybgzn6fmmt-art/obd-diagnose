@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="de">
+<meta charset="utf-8">
+<title>OBD Diagnose: Tests für Turbo und Motor</title>
+<pre id="out">Läuft …</pre>
+<script src="obd.js"></script>
+<script src="vwdata.js"></script>
+<script src="vw.js"></script>
+<script src="vwsim.js"></script>
+<script src="turbo.js"></script>
+<script>
+(async () => {
+  const { Elm } = OBD;
+  const { VwBus } = VW;
+  const T = TURBO;
+  const lines = []; let failed = 0;
+  const show = () => { document.getElementById('out').textContent = lines.join('\n'); };
+  const check = (name, ok, detail) => { if (!ok) failed++; lines.push((ok ? 'ok      ' : 'FEHLER  ') + name + (ok || detail == null ? '' : ': ' + detail)); show(); };
+  const eq = (name, got, want) => check(name, JSON.stringify(got) === JSON.stringify(want), `${JSON.stringify(got)} statt ${JSON.stringify(want)}`);
+
+  // Messung mit 10 Werten je Sekunde. f(Sekunde) liefert [Soll, Ist].
+  const drive = (seconds, f) => Array.from({ length: seconds * 10 }, (_, i) => {
+    const [target, actual] = f(i / 10);
+    return { t: 5000 + i * 100, rpm: 1500 + i * 10, target, actual, duty: 50 };
+  });
+
+  try {
+    // ---------- Felder deuten ----------
+    const rpm = [1, 60, 100], mbar = [18, 250, 200], percent = [23, 100, 128];
+    const f = (...list) => list.map(([id, a, b]) => ({ id, a, b }));
+    eq('Block 11', T.parse(11, f(rpm, mbar, [18, 250, 190], percent)), { rpm: 1200, target: 2000, actual: 1900, duty: 50 });
+    eq('Andere Einheit wird nicht geraten', T.parse(11, f(rpm, percent, mbar, percent)), null);
+    eq('Fehlendes Feld', T.parse(11, f(rpm, mbar, mbar)), null);
+    eq('Leere Antwort', T.parse(3, []), null);
+
+    // ---------- Auswerten ----------
+    eq('Zu kurz', T.analyse(drive(1, () => [1000, 1000]).slice(0, 9)).kind, 'few');
+    eq('Ganz leer', T.analyse([]).kind, 'few');
+    eq('Leerlauf', T.analyse(drive(10, () => [1010, 1000])).kind, 'noload');
+
+    // Soll springt nach 2 s auf 2000, Ist folgt in 1,5 s, schwingt 150 über und bleibt dann 40 darunter
+    const good = T.analyse(drive(12, (s) => [s < 2 ? 1000 : 2000, s < 2 ? 1000 : s < 3.5 ? 1000 + ((s - 2) / 1.5) * 1150 : s < 4 ? 2150 : 1960]));
+    eq('Druck steigt mit', good.kind, 'follows');
+    eq('Überschwingen', Math.round(good.over), 150);
+    eq('Anlauf zählt nicht als fehlend', Math.round(good.missing), 40);
+    eq('Höchster Wert', Math.round(good.peak.actual), 2150);
+    const late = T.analyse(drive(12, (s) => [s < 2 ? 1000 : 2000, s < 2 ? 1000 : 1700]));
+    eq('Dauerhaft 300 zu wenig', [late.kind, late.missing], ['follows', 300]);
+    const flat = T.analyse(drive(12, (s) => [s < 2 ? 1000 : 2100, s < 2 ? 1000 : 1080]));
+    eq('Druck bleibt aus', flat.kind, 'flat');
+    check('Druck bleibt aus wird markiert', T.verdict(flat).bad === true);
+    eq('Soll nie gehalten', T.analyse(drive(12, (s) => [1000 + s * 150, 1000 + s * 140])).missing, null);
+    eq('Messung beginnt unter Ladedruck: trotzdem erkannt', [T.analyse(drive(12, () => [2100, 1950])).kind, T.analyse(drive(12, (s) => [1600 + s * 45, 1600 + s * 8])).kind], ['follows', 'follows']);
+    check('Keine erfundene Grenze im Text', T.verdict(late).lines.some((x) => x.includes('nicht zu finden')));
+
+    // ---------- Bericht ----------
+    const text = T.report(drive(12, () => [1010, 1000]), new Date(2026, 11, 30, 12, 0), true);
+    check('Bericht nennt die Demo', text.includes('DEMO, alle Werte sind erfunden'));
+    check('Bericht beginnt bei Sekunde 0', text.includes('\n0,0;1500;1010;1000;50\n'));
+    eq('Bericht mit allen Werten', text.trim().split('\n').filter((x) => /^\d+,\d;/.test(x)).length, 120);
+
+    // ---------- Gegen den Simulator ----------
+    const sim = new GolfSim({ virtual: true, stn: true });
+    const elm = new Elm(sim);
+    elm.timeScale = 0.03;
+    await elm.reset();
+    const bus = new VwBus(elm, sim.clock);
+    await bus.start();
+    const engine = (await bus.modules()).find((m) => m.number === T.ENGINE);
+    check('Motor gefunden', !!engine);
+    for (const block of [T.BOOST, ...T.OTHERS]) check(`Block ${block} aus dem Simulator`, !!T.parse(block, await bus.readBlock(engine, block)));
+    await bus.release();
+    eq('Nichts verändert', sim.forbidden, []);
+  } catch (e) {
+    check('Ablauf', false, e.stack || e.message);
+  }
+  lines.push('', failed ? `${failed} von ${lines.length} FEHLGESCHLAGEN` : `Alle ${lines.length} bestanden`);
+  show();
+  document.title = failed ? 'FEHLER' : 'ok';
+})();
+</script>
+</html>

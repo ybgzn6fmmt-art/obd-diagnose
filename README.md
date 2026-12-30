@@ -28,23 +28,36 @@ Antwortet wenigstens der Motor, geht es mit „Nur den Motor lesen“ ohne neues
 
 Viele günstige Adapter mit der Kennung „ELM327 v1.5“ können die kurzen Nachrichten des VW-Protokolls nicht senden. Sie bestätigen die nötigen Befehle mit OK und hängen sich dann auf oder melden „CAN ERROR“. Die App probiert dafür mehrere Wege durch.
 
-„Protokoll kopieren“ liefert den Mitschnitt zwischen App, Adapter und Auto. Er kann die Fahrgestellnummer enthalten,
+„Protokoll kopieren“ liefert den Mitschnitt mit Uhrzeiten: jeden Befehl und jede Antwort zwischen App, Adapter und Auto, jeden Tipp, jede Meldung und jeden Programmfehler, dazu Browser, Version und was gerade zu sehen war.
+Die letzten 10 Verbindungen bleiben im Browser gespeichert, auch nach dem Neuladen, und stehen auf der Startseite bereit. Wird ein Protokoll sehr lang, bleiben Anfang und Ende erhalten. Laufende Messwerte stehen nach 10 fehlerfreien Runden nur noch als Stichprobe darin, bis etwas schiefgeht.
+„Hier stimmt etwas nicht“ markiert im Protokoll die Stelle, an der etwas aufgefallen ist.
+
+Das Protokoll verlässt das Gerät nur, wenn man es selbst kopiert oder teilt. Es kann die Fahrgestellnummer enthalten,
 gehört also nicht ungeprüft in öffentliche Foren oder Issues.
 
 ## Dateien
 
+- `journal.js`: Protokoll über alle Verbindungen, gespeichert im Browser
 - `obd.js`: Bluetooth, ELM327, Standard-OBD2, Demo-Auto
 - `vw.js`: VW-Protokoll TP 2.0 und KWP2000, über CAN für alle Steuergeräte, über die K-Leitung für den Motor
 - `vwdata.js`: Namen der Steuergeräte, Fehlertexte, Formeln der Messwertblöcke
+- `vwtargets.js`: Namen und Sollwerte der Messwertfelder, mit Quellen
 - `vwsim.js`: nachgebauter Golf 5 für Demo und Tests
+- `coding.js`: Codierung der Komfort-Steuergeräte lesen und sichern. Das Ändern ist gesperrt und nur gegen den Simulator gebaut
+- `codingfunctions.js`, `codingview.js`, `CODIEREN.md`: Bereich Codieren mit Rechercheergebnissen und offenen Punkten
+- `extras.js`: Schalter für die Zusatzbereiche Turbo und Motor, Codieren, Service und Stellgliedtest. Alle sind sichtbar, am echten Auto lesen sie nur
+- `turbo.js`, `turboview.js`: Ladedruck und Motorwerte live, Messung mit Ergebnis. Nur Lesen
+- `workshop.js`: einziger Weg für Service und Stellgliedtest, etwas am Auto zu verändern oder zu bewegen. Am echten Auto gesperrt. Merkt sich, wenn beim Schließen der Seite noch etwas lief, und warnt beim nächsten Öffnen
+- `service.js`, `serviceview.js`, `SERVICE.md`: Bereich Service
+- `actuators.js`, `actuatorview.js`, `STELLGLIEDTEST.md`: Bereich Stellgliedtest
 - `codes.js`: Beschreibungen genormter Fehlercodes
 - `app.js`, `index.html`, `style.css`: Oberfläche
 
 ## Grenzen
 
 - Neuere Modelle ab etwa 2010 nutzen meist ein anderes Protokoll (UDS), das die App nicht spricht.
-- Die Bedeutung der Messwertfelder hängt vom Steuergerät ab. Die Formeln stammen aus freien Projekten, nicht von VW.
-- Kein Codieren, keine Anpassungen, keine Stellglieddiagnose.
+- Die Bedeutung der Messwertfelder hängt vom Steuergerät ab. Formeln, Namen und Sollwerte stammen aus freien Quellen, nicht von VW. Sollwerte gibt es nur dort, wo eine Quelle sie nennt: für den Motor, die Bremsen, die Lenkhilfe und die Klimaanlage. Welche das ist, steht in `vwtargets.js`.
+- Im VW-Modus liest die App am echten Auto nur. Codieren, Anpassungen, Löschen und Stellgliedtest sind dort gesperrt und laufen nur gegen den nachgebauten Golf.
 
 ## Quellen
 
