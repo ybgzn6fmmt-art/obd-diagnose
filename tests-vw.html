@@ -485,7 +485,8 @@
     const before = car.sim.frames.length;
     await car.bus.release();
     const sent = car.sim.frames.slice(before).filter((f) => f.includes('->'));
-    return all(same('Eingeschlafen', car.sim.stats.naps, 1), same('Beim Aufwachen gesendet', sent, []), same('Danach', await ids(), [1, 39, 30, 26]));
+    const after = await ids();
+    return all(same('Eingeschlafen', car.sim.stats.naps, 1), same('Beim Aufwachen gesendet', sent, []), same('Danach', after, [1, 39, 30, 26]));
   });
   test('OBDLink CX: kurze Pause weckt nicht unnötig', async (start) => {
     const car = await start({ stn: true });

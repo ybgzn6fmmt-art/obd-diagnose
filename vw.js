@@ -270,7 +270,8 @@
     async _close() {
       const c = this.channel;
       this.channel = null;
-      if (c && !this.elm.closed) await this._raw(c.tx, [0xa8]).catch(() => {});
+      // Nach einer langen Pause ist der Kanal längst zu, und der Adapter wäre dafür nicht mehr eingestellt.
+      if (c && !this.elm.closed && !this.elm.napping()) await this._raw(c.tx, [0xa8]).catch(() => {});
     }
 
     // Sammelt eine vollständige Nachricht ein und bestätigt sie.
@@ -494,12 +495,7 @@
       });
     }
 
-    release() {
-      return this._exclusive(async () => {
-        await this._refresh();
-        await this._close();
-      });
-    }
+    release() { return this._exclusive(() => this._close()); }
   }
 
   // ---------- Motorsteuergerät über die K-Leitung ----------
