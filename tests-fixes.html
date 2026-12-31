@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="de">
+<meta charset="utf-8">
+<title>OBD Diagnose: Tests zu den Korrekturen</title>
+<pre id="out">Läuft …</pre>
+<script src="obd.js"></script>
+<script src="vwdata.js"></script>
+<script src="vw.js"></script>
+<script src="vwsim.js"></script>
+<script src="coding.js"></script>
+<script src="codingdata.js"></script>
+<script src="codingfunctions.js"></script>
+<script src="codingview.js"></script>
+<script src="workshop.js"></script>
+<script src="guides.js"></script>
+<script>
+(async () => {
+  const { Elm } = OBD;
+  const { VwBus } = VW;
+  const lines = []; let failed = 0;
+  const show = () => { document.getElementById('out').textContent = lines.join('\n'); };
+  const check = (name, ok, detail) => { if (!ok) failed++; lines.push((ok ? 'ok      ' : 'FEHLER  ') + name + (ok || detail == null ? '' : ': ' + detail)); show(); };
+  const eq = (name, got, want) => check(name, JSON.stringify(got) === JSON.stringify(want), `${JSON.stringify(got)} statt ${JSON.stringify(want)}`);
+  const bytes = (s) => s.match(/../g).map((b) => parseInt(b, 16));
+  const hex = (b) => b.map((x) => x.toString(16).toUpperCase().padStart(2, '0')).join('');
+  // Kein setTimeout, das bremst der Browser im Hintergrund.
+  const tick = () => new Promise((r) => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => { port1.close(); r(); };
+    port2.postMessage(0);
+  });
+  const until = async (what, test) => {
+    const end = performance.now() + 20000;
+    while (!test()) {
+      if (performance.now() > end) throw new Error('Nicht eingetreten: ' + what);
+      await tick();
+    }
+  };
+
+  // Erfundene Codierungen in der Länge der echten. Beides ist angemeldet.
+  const POWER = '01828A2100030100000200000300000000010A0B0C';
+  const POWER_OFF = '01808A2100030100000200000300000000010A0B0C';
+  const GATE = '110B414003000000';
+  const GATE_OFF = '110B410003000000';
+  const WASH = 'scheinwerferreinigung';
+  const CLEAN = 'Scheinwerferreinigung abmelden';
+  const OLD_RADIO = 'Altes Radio abmelden';
+  const AGAIN = 'Wieder anmelden';
+  const READ = 'Einstellungen neu lesen';
+  const RESTORE = 'Sicherung wiederherstellen';
+
+  const unit = (sim, number) => sim.modules.find((m) => m.number === number);
+  const value = (c, number) => hex(unit(c.sim, number).coding);
+
+  // asCar: ein Adapter, der kein Simulator ist, auch wenn dahinter einer antwortet. So sieht das echte Auto für die App aus.
+  const open = async ({ asCar = true, change, ...options } = {}) => {
+    const sim = new GolfSim({ virtual: true, stn: true, writable: true, running: false, volts: 12.8, ...options });
+    Object.assign(unit(sim, 0x09), { part: '3C0937049E', coding: bytes(POWER) });
+    Object.assign(unit(sim, 0x19), { part: '1K0907530K', coding: bytes(GATE) });
+    if (change) change(sim);
+    const real = { clock: sim.clock, write: (x) => sim.write(x), close: () => sim.close(), set ondata(f) { sim.ondata = f; }, set onclose(f) { sim.onclose = f; } };
+    const elm = new Elm(asCar ? real : sim);
+    elm.timeScale = 0.03;
+    await elm.reset();
+    const bus = new VwBus(elm, sim.clock);
+    await bus.start();
+    return { sim, elm, bus };
+  };
+  // work(n, module, request, answer) statt der Antwort auf den n-ten Schreibbefehl. 1 ist der Probelauf, 2 die Änderung.
+  const onWrite = (number, work) => (sim) => {
+    const m = unit(sim, number); const answer = m._answer.bind(m); let n = 0;
+    m._answer = (q) => (q[0] === 0x3b ? work(++n, m, q, () => answer(q)) : answer(q));
+  };
+
+  const KEY = 'obd-codierungen';
+  const mine = localStorage.getItem(KEY); // eigene Sicherungen auf diesem PC, am Ende wieder da
+  localStorage.removeItem(KEY);
+  localStorage.removeItem('obd-codierung-offen');
+
+  try {
+    // ---------- Texte ----------
+
+    const { fixes } = CODINGDATA;
+    eq('Genau die freigegebenen Korrekturen, Scheinwerfer zuerst', fixes.map((f) => f.id), CODING.RELEASED.map((r) => r.id));
+    eq('Namen wie in der Fehlersuche', fixes.map((f) => f.title), [CLEAN, OLD_RADIO]);
+    const strings = [];
+    const collect = (x) => { if (typeof x === 'string') strings.push(x); else if (x && typeof x === 'object') Object.values(x).forEach(collect); };
+    collect(fixes);
+    eq('Sprache: keine Gedankenstriche, keine Ausrufezeichen', strings.filter((s) => /[–—!]| - /.test(s)), []);
+    const guides = await (await fetch('guides.js')).text();
+    eq('Die Fehlersuche verweist auf diese Namen', ['„Korrekturen“', `„${CLEAN}“`, `„${OLD_RADIO}“`, `„${AGAIN}“`].filter((t) => !guides.includes(t)), []);
+
+    // ---------- Oberfläche, eingebunden wie in app.js ----------
+
+    const page = new DOMParser().parseFromString(await (await fetch('index.html')).text(), 'text/html');
+    const view = document.importNode(page.getElementById('view-coding'), true);
+    document.body.append(view);
+    view.hidden = false;
+    const q = (s) => view.querySelector(s);
+    const session = { bus: null, demo: false, scanning: false };
+    let chain = Promise.resolve(); let list = null; let copied = ''; const logged = [];
+    const exclusive = (fn) => { const r = chain.then(fn); chain = r.catch(() => {}); return r; };
+    const ui = CODINGVIEW({
+      session: () => ({ ...session }), exclusive,
+      getModules: async (bus, onStep, stopped) => {
+        if (!list) { const found = await bus.modules(onStep, stopped); if (bus !== session.bus || !found) return []; list = found; }
+        return list;
+      },
+      moduleName: (m) => VWDATA.moduleName(m.number), copyText: (t) => { copied = t; }, errorText: (e) => { logged.push(OBD.errorText(e)); return OBD.errorText(e); },
+    });
+    const row = (id) => q(`#coding-fixes [data-id=${id}]`);
+    const badge = (id) => row(id).querySelector('.fn-state').textContent;
+    const says = (id) => row(id).querySelector('.action').textContent;
+    const buttonsOf = (root) => [...root.querySelectorAll('button')].map((b) => b.textContent);
+    const find = (root, label) => [...root.querySelectorAll('button')].find((x) => x.textContent === label);
+    const tap = (root, label) => {
+      const b = find(root, label);
+      if (!b || b.disabled) throw new Error(`Kein Knopf „${label}“, sondern: ${buttonsOf(root).join(' | ')}`);
+      b.click();
+    };
+    const dialog = q('#coding-ask');
+    const panel = q('#coding-run');
+    const step = panel.querySelector('[role=status]');
+    const stopButton = find(panel, 'Abbrechen');
+    const alarms = () => [...document.querySelectorAll('dialog[data-keep]')];
+    const closeAlarms = () => { for (const d of alarms()) { d.close(); d.remove(); } };
+    const lost = () => { session.bus = null; ui.stop(); for (const d of document.querySelectorAll('dialog[open]:not([data-keep])')) d.close(); view.hidden = true; ui.leave(); };
+    const connect = async (options = {}) => {
+      if (session.bus) session.bus.elm.close();
+      const c = await open(options);
+      Object.assign(session, { bus: c.bus, demo: options.asCar === false, scanning: false });
+      list = null;
+      chain = Promise.resolve();
+      c.elm.onclose = () => { if (session.bus === c.bus) lost(); };
+      view.hidden = false;
+      ui.reset();
+      ui.leave();
+      ui.draw();
+      return c;
+    };
+    const connectRead = async (options) => { const c = await connect(options); await ui.read(); return c; };
+    const idle = async () => { await until('Vorgang fertig', () => panel.hidden); await chain; };
+    const say = async (label) => { await until('Rückfrage', () => dialog.open); tap(dialog, label); await tick(); };
+    const fix = async (id, label) => { tap(row(id), label); await say(label); await idle(); };
+
+    ui.draw();
+    eq('Ohne Auto: zwei Karten, kein Zustand, kein Knopf', [[...q('#coding-fixes').querySelectorAll('.fn')].map((r) => [r.dataset.id, r.querySelector('.fn-state').textContent]), buttonsOf(q('#coding-fixes .fn-group')), panel.hidden], [[[WASH, ''], ['radio', '']], [], true]);
+    check('Jede Karte: Wofür, Voraussetzung, Vorher, Risiko und sichere Quelle', CODING.RELEASED.every((r) => /Wofür.*Jetzt.*Voraussetzung.*Vorher.*12,5 V.*Risiko(Gering|Mittel)/.test(row(r.id).textContent) && row(r.id).querySelector(`a[href="${r.source}"][rel~="noreferrer"]`)));
+    check('Beginnt damit, dass beides freiwillig ist', /^KorrekturenBeides ist freiwillig/.test(q('#coding-fixes').textContent));
+
+    // ---------- Am Auto: abmelden und wieder anmelden ----------
+
+    let car = await connect();
+    eq('Verbunden, aber noch nicht gelesen: kein Knopf zum Ändern', [buttonsOf(row(WASH)), /Tippe oben auf „Einstellungen lesen“/.test(row(WASH).textContent)], [[], true]);
+    await ui.read();
+    eq('Gelesen: beides angemeldet', [badge(WASH), badge('radio'), buttonsOf(row(WASH)), buttonsOf(row('radio'))], ['Angemeldet', 'Angemeldet', [CLEAN], [OLD_RADIO]]);
+    row(WASH).open = true;
+
+    let sent = car.sim.commands.length;
+    tap(row(WASH), CLEAN);
+    await until('Rückfrage', () => dialog.open);
+    eq('Rückfrage: Abbrechen ist vorgewählt', dialog.querySelector('[autofocus]').textContent, 'Abbrechen');
+    check('Rückfrage: sagt, was sich ändert und dass es zurückgeht', /eine einzige Einstellung/.test(dialog.textContent) && /zurückstellen/.test(dialog.textContent) && /Xenon/.test(dialog.textContent), dialog.textContent);
+    await say('Abbrechen');
+    tap(row(WASH), CLEAN);
+    await until('Rückfrage', () => dialog.open);
+    dialog.close(); // Escape
+    for (let i = 0; i < 20; i++) await tick();
+    eq('Rückfrage abgebrochen oder geschlossen: nichts gesendet', [car.sim.commands.length - sent, car.sim.written, panel.hidden], [0, [], true]);
+
+    const seen = [];
+    const watch = new MutationObserver(() => {
+      const t = step.textContent;
+      if (seen.length && seen[seen.length - 1].t === t) return;
+      seen.push({ t, stop: !stopButton.hidden, shown: !panel.hidden, locked: q('#coding-read').disabled && [...q('#coding-fixes .fn-group').querySelectorAll('button')].every((b) => b.disabled) });
+    });
+    watch.observe(step, { childList: true, characterData: true, subtree: true });
+    find(row(WASH), CLEAN).click();
+    find(row(WASH), CLEAN).click();
+    await until('Rückfrage', () => dialog.open);
+    const yes = find(dialog, CLEAN);
+    yes.click();
+    yes.click();
+    await until('Vorgang läuft', () => !panel.hidden);
+    const during = [car.bus.working !== null, ui.read() instanceof Promise, find(row(WASH), CLEAN).disabled];
+    await until('Verbindung gesperrt', () => car.bus.working);
+    await idle();
+    watch.disconnect();
+    eq('Während des Vorgangs ist alles andere gesperrt', during[2], true);
+    eq('Doppelt getippt: nur ein Probelauf und eine Änderung', car.sim.written.map((w) => w.coding), [POWER, POWER_OFF]);
+    eq('Abgemeldet: genau ein Bit, Gateway unverändert', [value(car, 0x09), value(car, 0x19)], [POWER_OFF, GATE]);
+    const steps = seen.filter((s) => /^Schritt/.test(s.t));
+    eq('Drei Schritte, deutlich angezeigt', steps.map((s) => s.t), ['Schritt 1 von 3. Einstellung wird gelesen …', 'Schritt 2 von 3. Probelauf: Die Einstellung wird unverändert zurückgeschrieben …', 'Schritt 3 von 3. Scheinwerferreinigung wird abgemeldet …']);
+    eq('Abbrechen geht nur bis vor dem Ändern, der Rest ist gesperrt', [steps.map((s) => s.stop), steps.every((s) => s.shown && s.locked)], [[true, true, false], true]);
+    eq('Danach: Zustand, Knopf, nächster Schritt', [badge(WASH), buttonsOf(row(WASH)), says(WASH).startsWith('Abgemeldet und nachgelesen. Lösche jetzt den Fehler 00924 unter „Extras“, „Service“, schalte die Zündung aus und wieder ein und lies neu aus.'), row(WASH).open], ['Abgemeldet', [AGAIN], true, true]);
+    eq('Danach: Verbindung wieder frei, nichts Fremdes gesendet', [car.bus.working, car.sim.forbidden, car.sim.stats.unclosed, q('#coding-read').disabled], [null, [], 0, false]);
+    eq('Sicherungen auf dem Gerät, die erste mit dem alten Stand', CODING.parseBackup(localStorage.getItem(KEY)).map((b) => b.text), [POWER, POWER]);
+    q('#coding-copy').click();
+    eq('Sicherung kopieren enthält den neuen Stand', CODING.parseBackup(copied).find((b) => b.number === 0x09).text, POWER_OFF);
+
+    tap(row(WASH), AGAIN);
+    await until('Rückfrage', () => dialog.open);
+    check('Wieder anmelden fragt auch nach', /rechnet es wieder mit einer Scheinwerferreinigung/.test(dialog.textContent));
+    await say(AGAIN);
+    await idle();
+    eq('Wieder angemeldet, alles wie am Anfang', [value(car, 0x09), badge(WASH), buttonsOf(row(WASH)), /^Wieder angemeldet und nachgelesen/.test(says(WASH))], [POWER, 'Angemeldet', [CLEAN], true]);
+
+    tap(row('radio'), OLD_RADIO);
+    await until('Rückfrage', () => dialog.open);
+    check('Radio: Rückfrage nennt das Risiko und dass der Erfolg nicht sicher ist', /Radio nicht mehr angeht/.test(dialog.textContent) && /Lenkradtasten/.test(dialog.textContent) && /„Wieder anmelden“/.test(dialog.textContent) && /nicht sicher/.test(dialog.textContent), dialog.textContent);
+    await say(OLD_RADIO);
+    await idle();
+    eq('Radio abgemeldet: genau ein Bit, Hinweis auf Radio und Lenkradtasten', [value(car, 0x19), value(car, 0x09), badge('radio'), /Lenkradtasten noch gehen/.test(says('radio')), /01305/.test(says('radio'))], [GATE_OFF, POWER, 'Abgemeldet', true, true]);
+    await fix('radio', AGAIN);
+    eq('Radio wieder angemeldet', [value(car, 0x19), badge('radio')], [GATE, 'Angemeldet']);
+
+    // ---------- Was nicht angeboten wird ----------
+
+    const withPower = (more) => ({ change: (sim) => Object.assign(unit(sim, 0x09), more) });
+    for (const [name, code] of [['Byte 0', '03828A2100030100000200000300000000010A0B0C'], ['Byte 3', '01828A3100030100000200000300000000010A0B0C']]) {
+      car = await connectRead(withPower({ coding: bytes(code) }));
+      eq(`Xenon angemeldet (${name}): kein Abmelden, mit Begründung`, [badge(WASH), buttonsOf(row(WASH)), /Xenon angemeldet.*Pflicht/.test(says(WASH))], ['Angemeldet', [], true]);
+    }
+    for (const [name, more] of [['andere Teilenummer', { part: '3C0937049AJ' }], ['andere Länge', { coding: bytes(POWER + '0000') }], ['andere Busadresse', { addr: 0x30 }], ['Text mit HTML', { part: '<img src=x>' }]]) {
+      car = await connectRead(withPower(more));
+      eq(`Passt nicht: ${name}`, [badge(WASH), buttonsOf(row(WASH)), /Passt nicht zu deinem Steuergerät/.test(row(WASH).textContent), view.querySelectorAll('img').length, badge('radio')], ['Passt nicht', [], true, 0, 'Angemeldet']);
+    }
+    car = await connectRead({ change: (sim) => { sim.modules = sim.modules.filter((m) => m.number !== 0x09); } });
+    eq('Bordnetz antwortet nicht: kein Zustand, kein Knopf', [badge(WASH), buttonsOf(row(WASH)), /hat sich nicht gemeldet/.test(row(WASH).textContent)], ['Unbekannt', [], true]);
+    session.bus = Object.assign(Object.create(car.bus), { engineOnly: true });
+    ui.reset(); ui.draw();
+    eq('Nur Motor erreichbar: nichts angeboten', [buttonsOf(row(WASH)), /nur den Motor/.test(row(WASH).textContent)], [[], true]);
+    session.bus = car.bus;
+
+    // ---------- Vorher abgebrochen oder abgelehnt ----------
+
+    for (const [name, options, pattern] of [
+      ['Batterie schwach', { volts: 12.1 }, /^Die Batterie ist mit 12,1 V zu schwach/],
+      ['Motor läuft', { running: true }, /^Der Motor läuft/],
+    ]) {
+      car = await connectRead(options);
+      await fix(WASH, CLEAN);
+      eq(`${name}: Grund steht da, erst neu lesen, nichts geschrieben`, [pattern.test(says(WASH)), /Probelauf/.test(says(WASH)), buttonsOf(row(WASH)), car.sim.written, logged.some((t) => pattern.test(t))], [true, false, [READ], [], true]);
+      tap(row(WASH), READ);
+      await until('gelesen', () => !q('#coding-read').disabled);
+      eq(`${name}: nach dem Lesen wieder möglich`, [buttonsOf(row(WASH)), says(WASH)], [[CLEAN], CLEAN]);
+    }
+
+    let writes = 0;
+    car = await connectRead({ change: onWrite(0x09, () => { writes++; return [0x7f, 0x3b, 0x22]; }) });
+    await fix(WASH, CLEAN);
+    eq('Probelauf abgelehnt: alles wie vorher, Protokoll schicken, kein zweiter Versuch', [writes, value(car, 0x09), /Es ist alles wie vorher\. Das war erst der Probelauf\./.test(says(WASH)), /Protokoll/.test(says(WASH)), buttonsOf(row(WASH))], [1, POWER, true, true, [READ]]);
+    writes = 0;
+    car = await connectRead({ change: onWrite(0x09, (n, m, r, answer) => { writes = n; return n === 1 ? answer() : [0x7f, 0x3b, 0x31]; }) });
+    await fix(WASH, CLEAN);
+    eq('Erst die Änderung abgelehnt: alles wie vorher', [writes, value(car, 0x09), /Es ist alles wie vorher/.test(says(WASH)), /Probelauf/.test(says(WASH)), buttonsOf(row(WASH))], [2, POWER, true, false, [READ]]);
+
+    // ---------- Abbrechen ----------
+
+    for (const [name, text, count] of [['beim Lesen', /^Schritt 1/, 0], ['beim Probelauf', /^Schritt 2/, 1]]) {
+      car = await connectRead();
+      tap(row(WASH), CLEAN);
+      await say(CLEAN);
+      await until(name, () => text.test(step.textContent));
+      stopButton.click();
+      eq(`Abbrechen ${name}: wird beendet`, [step.textContent, stopButton.disabled], ['Wird beendet …', true]);
+      await idle();
+      eq(`Abbrechen ${name}: nichts geändert`, [car.sim.written.map((w) => w.coding), value(car, 0x09), says(WASH), badge(WASH)], [Array(count).fill(POWER), POWER, 'Abgebrochen. Es wurde nichts geändert.' + CLEAN, 'Angemeldet']);
+    }
+
+    car = await connectRead();
+    let release; exclusive(() => new Promise((r) => { release = r; })); // die App liest gerade aus
+    session.scanning = true;
+    tap(row(WASH), CLEAN);
+    await say(CLEAN);
+    sent = car.sim.commands.length;
+    check('Wartet, solange ausgelesen wird', /gerade ausgelesen/.test(step.textContent), step.textContent);
+    stopButton.click();
+    release();
+    session.scanning = false;
+    await chain;
+    eq('Beim Warten abgebrochen: nichts gesendet', [car.sim.commands.length - sent, panel.hidden, says(WASH)], [0, true, 'Abgebrochen. Es wurde nichts geändert.' + CLEAN]);
+
+    tap(row(WASH), CLEAN);
+    await until('Rückfrage', () => dialog.open);
+    ui.leave();
+    for (let i = 0; i < 20; i++) await tick();
+    eq('Andere Ansicht geöffnet: Rückfrage zu, nichts gesendet', [dialog.open, car.sim.commands.length - sent], [false, 0]);
+
+    tap(row(WASH), CLEAN);
+    await say(CLEAN);
+    await until('Änderung', () => /^Schritt 3/.test(step.textContent));
+    ui.leave();
+    await idle();
+    eq('Letzter Schritt, aber noch nichts geschrieben, Ansicht verlassen: nichts geändert', [value(car, 0x09), car.sim.written.length, badge(WASH), /^Abgebrochen\. Es wurde nichts geändert\./.test(says(WASH)), CODING.unfinished()], [POWER, 1, 'Angemeldet', true, []]);
+
+    tap(row(WASH), CLEAN);
+    await say(CLEAN);
+    await until('geschrieben', () => car.sim.written.length === 3);
+    ui.leave();
+    await idle();
+    eq('Nach dem Schreiben die Ansicht verlassen: läuft zu Ende', [value(car, 0x09), badge(WASH), CODING.unfinished()], [POWER_OFF, 'Abgemeldet', []]);
+
+    // Trennen wie in app.js: leave(), auf bus.working warten, dann schließen
+    car = await connectRead();
+    tap(row(WASH), CLEAN);
+    await say(CLEAN);
+    await until('Probelauf', () => /^Schritt 2/.test(step.textContent));
+    ui.leave();
+    await car.bus.working;
+    car.elm.close();
+    await until('Vorgang fertig', () => panel.hidden || !session.bus);
+    await chain;
+    ui.draw();
+    eq('Getrennt beim Probelauf: sauber beendet, keine Warnung', [value(car, 0x09), car.sim.written.length, badge(WASH), alarms().length], [POWER, 1, 'Angemeldet', 0]);
+
+    // ---------- Verbindung weg mitten im Ändern ----------
+
+    const cut = (store) => onWrite(0x09, (n, m, r, answer) => {
+      if (n === 1) return answer();
+      const a = store ? answer() : [0x7f, 0x3b, 0x78];
+      queueMicrotask(() => m.sim.unplug());
+      return a;
+    });
+    for (const store of [false, true]) {
+      const name = store ? 'schon gespeichert' : 'noch nicht gespeichert';
+      car = await connectRead({ change: cut(store) });
+      tap(row(WASH), CLEAN);
+      await say(CLEAN);
+      await until('Warnung', () => alarms().length);
+      check(`Verbindung weg (${name}): Fenster trotz geschlossener Ansicht`, /abgebrochen/.test(alarms()[0].textContent) && /zuerst die Einstellungen neu/.test(alarms()[0].textContent), alarms()[0].textContent);
+      closeAlarms();
+      view.hidden = false;
+      ui.draw();
+      eq(`Verbindung weg (${name}): unklar, kein Knopf zum Ändern`, [badge(WASH), buttonsOf(row(WASH)), /Verbinde dich neu/.test(says(WASH))], ['Unklar', ['Sicherung kopieren'], true]);
+
+      if (!store) {
+        await connectRead({ asCar: false });
+        eq('Dazwischen die Demo: die Meldung vom Auto mischt sich nicht ein', [badge(WASH), says(WASH)], ['Angemeldet', CLEAN]);
+      }
+      const now = value(car, 0x09);
+      car = await connect(withPower({ coding: bytes(now) }));
+      eq(`Neu verbunden (${name}): Meldung und Sicherung noch da, zuerst neu lesen`, [badge(WASH), buttonsOf(row(WASH))], ['Unklar', [READ, 'Sicherung kopieren']]);
+      find(row(WASH), 'Sicherung kopieren').click();
+      eq(`Neu verbunden (${name}): Sicherung hat den alten Stand`, CODING.parseBackup(copied).map((b) => b.text), [POWER]);
+      tap(row(WASH), READ);
+      await until('gelesen', () => !q('#coding-read').disabled);
+      eq(`Neu gelesen (${name}): wieder klar, nichts von selbst geschrieben`, [now, badge(WASH), buttonsOf(row(WASH)), car.sim.written], store ? [POWER_OFF, 'Abgemeldet', [AGAIN], []] : [POWER, 'Angemeldet', [CLEAN], []]);
+      check(`Neu gelesen (${name}): sagt es`, store ? /^Neu gelesen: Abgemeldet\. Lösche jetzt den Fehler 00924/.test(says(WASH)) : /^Neu gelesen: Angemeldet\./.test(says(WASH)), says(WASH));
+    }
+
+    // ---------- Etwas anderes gespeichert ----------
+
+    const WRONG = '01808A2100030100000200000300000000010A0F0C';
+    const spoil = onWrite(0x09, (n, m, r, answer) => { const a = answer(); if (n === 2) m.coding = bytes(WRONG); return a; });
+    for (const asCar of [false, true]) {
+      const name = asCar ? 'am Auto' : 'in der Demo';
+      car = await connectRead({ asCar, change: spoil });
+      await fix(WASH, CLEAN);
+      eq(`Etwas anderes gespeichert ${name}: Wiederherstellen angeboten`, [value(car, 0x09), badge(WASH), buttonsOf(row(WASH)), /etwas anderes/.test(says(WASH))], [WRONG, 'Falsch', [RESTORE, 'Sicherung kopieren'], true]);
+      if (asCar) {
+        car = await connect(withPower({ coding: bytes(WRONG) }));
+        eq('Neu verbunden: Meldung noch da, zuerst neu lesen', [badge(WASH), buttonsOf(row(WASH))], ['Falsch', [READ, 'Sicherung kopieren']]);
+        await ui.read();
+        eq('Neu gelesen: immer noch falsch, Wiederherstellen angeboten', [badge(WASH), buttonsOf(row(WASH))], ['Falsch', [RESTORE, 'Sicherung kopieren']]);
+      }
+      const before = car.sim.written.length;
+      tap(row(WASH), RESTORE);
+      await say('Abbrechen');
+      eq(`Wiederherstellen ${name}: Rückfrage abgebrochen, nichts geschrieben`, car.sim.written.length, before);
+      let working = false;
+      tap(row(WASH), RESTORE);
+      await say(RESTORE);
+      await until('Wiederherstellen', () => { working = working || !!car.bus.working; return panel.hidden; });
+      await chain;
+      eq(`Wiederhergestellt ${name}`, [value(car, 0x09), badge(WASH), buttonsOf(row(WASH)), /^Wiederhergestellt und nachgelesen/.test(says(WASH)), working, car.bus.working], [POWER, 'Angemeldet', [CLEAN], true, true, null]);
+    }
+
+    // ---------- Demo ----------
+
+    localStorage.removeItem(KEY);
+    car = await connectRead({ asCar: false, running: true });
+    tap(row(WASH), CLEAN);
+    await say(CLEAN);
+    await until('Probelauf', () => /^Schritt 2/.test(step.textContent));
+    eq('Demo: Motor dafür aus, das steht auch da', [car.sim.opt.running, /den Motor ausgeschaltet/.test(panel.textContent)], [false, true]);
+    await idle();
+    eq('Demo: abgemeldet, Motor wieder normal, Hinweis bleibt', [value(car, 0x09), car.sim.opt.running, badge(WASH), /den Motor ausgeschaltet/.test(says(WASH))], [POWER_OFF, true, 'Abgemeldet', true]);
+    eq('Demo: Sicherungen vom Auto bleiben unberührt', localStorage.getItem(KEY), null);
+    car = await connect();
+    eq('Danach das Auto: nichts aus der Demo übrig', [badge(WASH), badge('radio'), says(WASH)], ['', '', '']);
+    eq('Keine übrig gebliebenen Fenster', [alarms().length, dialog.open], [0, false]);
+
+    // ---------- Seite mitten im Schreiben geschlossen ----------
+
+    car = await connectRead({ change: cut(true) });
+    tap(row(WASH), CLEAN);
+    await say(CLEAN);
+    await until('Warnung', () => alarms().length);
+    closeAlarms();
+    eq('Mitten im Schreiben: dauerhaft gemerkt, mit dem alten Stand', CODING.unfinished().map((k) => [k.number, k.text]), [[0x09, POWER]]);
+    // Neu geladen heißt: eine neue Ansicht, die nur kennt, was gespeichert ist.
+    const wrongNow = await open(withPower({ coding: bytes(WRONG) }));
+    Object.assign(session, { bus: wrongNow.bus, demo: false });
+    list = null;
+    view.hidden = false;
+    const fresh = CODINGVIEW({ session: () => ({ ...session }), exclusive, getModules: (bus) => bus.modules(), moduleName: (m) => VWDATA.moduleName(m.number), copyText: (t) => { copied = t; }, errorText: OBD.errorText });
+    fresh.reset();
+    fresh.draw();
+    eq('Neu geladen: unklar, zuerst neu lesen, Sicherung noch da', [badge(WASH), buttonsOf(row(WASH)), badge('radio')], ['Unklar', [READ, 'Sicherung kopieren'], '']);
+    find(row(WASH), 'Sicherung kopieren').click();
+    eq('Neu geladen: Sicherung hat den alten Stand', CODING.parseBackup(copied).map((b) => b.text), [POWER]);
+    await fresh.read();
+    eq('Neu geladen und gelesen, etwas anderes steht drin: Wiederherstellen angeboten', [badge(WASH), buttonsOf(row(WASH)), CODING.unfinished().length], ['Falsch', [RESTORE, 'Sicherung kopieren'], 1]);
+    tap(row(WASH), RESTORE);
+    await until('Rückfrage', () => q('#coding-ask').open);
+    tap(q('#coding-ask'), RESTORE);
+    await until('wiederhergestellt', () => badge(WASH) === 'Angemeldet');
+    eq('Neu geladen: wiederhergestellt, nichts mehr offen', [value(wrongNow, 0x09), buttonsOf(row(WASH)), CODING.unfinished()], [POWER, [CLEAN], []]);
+    view.remove();
+  } catch (e) { check('Testlauf', false, e.stack || e); }
+
+  localStorage.removeItem('obd-codierung-offen');
+  if (mine === null) localStorage.removeItem(KEY); else localStorage.setItem(KEY, mine);
+  lines.push('', failed ? `${failed} FEHLGESCHLAGEN` : 'Alle Tests bestanden');
+  show();
+})();
+</script>
+</html>

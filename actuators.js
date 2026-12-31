@@ -171,7 +171,8 @@
       note: 'Vollständige Listen gibt es nur für Golf 6 und Touran. Beim Golf 5 kann manches fehlen.',
     },
     {
-      number: 0x17, about: 'Zeiger, Lampen und Ton im Tacho', before: [], warnings: ['Ein Ton kann kommen.'], parts: DASH_PARTS,
+      number: 0x17, about: 'Zeiger, Lampen und Ton im Tacho', before: [],
+      warnings: ['Ein Ton kann kommen.', 'Viele Lampen können kurz leuchten, auch die für ABS und Airbag. Das gehört zum Test. Diese Steuergeräte spricht die App nicht an. Leuchtet danach noch eine, schalte die Zündung aus und wieder ein.'], parts: DASH_PARTS,
       note: 'Bei einem Golf 5 brach dieser Test mit einem anderen Programm ab, obwohl der Tacho in Ordnung war.',
     },
     {

@@ -1,5 +1,5 @@
 // Die Funktionen im Bereich „Codieren“ und was die gelesene Codierung über sie sagt.
-// Hier wird nichts geschrieben und nichts freigeschaltet. Was geschrieben werden dürfte, steht allein in WRITE_LIST in coding.js.
+// Hier wird nichts geschrieben und nichts freigeschaltet. Was geschrieben werden dürfte, steht allein in RELEASED und WRITE_LIST in coding.js.
 // Alles stammt aus Quellen im Netz, am Auto ist nichts geprüft.
 (function (root) {
   'use strict';

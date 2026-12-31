@@ -113,20 +113,59 @@
     eq('Ohne Auto: Bauteile je Bereich ansehbar', flawed, []);
     check('Airbag, Bremsen, Lenkung, Wegfahrsperre: nie, mit Begründung', /nie ansteuertAirbag, Bremsen mit ABS, Lenkung und Wegfahrsperre\. Ein Fehler dort/.test(text()));
 
-    // ---------- Echtes Auto: gesperrt ----------
+    // ---------- Echtes Auto: nur der Tacho ----------
 
     let car = await connect({ real: true }, false);
-    check('Am Auto: Sperre steht schon in der Übersicht', /Am Auto noch gesperrt/.test(text()));
-    const locked = [];
-    for (const a of AREAS) {
-      enter(a.number);
-      if (!/Am Auto noch gesperrt/.test(text()) || find('Test vorbereiten') || find('Test jetzt starten')) locked.push(a.number);
-      press('Alle Bereiche');
-    }
+    check('Am Auto: Übersicht sagt, dass zuerst nur der Tacho geht', /Am Auto geht zuerst nur der Tacho/.test(text()));
+    const startable = () => {
+      const open = [];
+      for (const a of AREAS) {
+        enter(a.number);
+        const shut = /Am Auto noch gesperrt/.test(text());
+        if (!shut || find('Test vorbereiten') || find('Test jetzt starten')) open.push([a.number, shut, !!find('Test vorbereiten')]);
+        press('Alle Bereiche');
+      }
+      return open;
+    };
+    eq('Am Auto: nur beim Tacho ein Start, alles andere gesperrt', startable(), [[0x17, false, true]]);
     view.leave(); view.draw(); view.stop(); view.draw();
     await idle();
-    eq('Am Auto: in keinem Bereich ein Start, keine verändernde Anfrage', [locked, changing(car.sim), car.sim.work, car.sim.busy], [[], 0, [], []]);
+    eq('Am Auto: Ansehen allein sendet nichts Veränderndes', [changing(car.sim), car.sim.work, car.sim.busy, car.sim.opt.running], [0, [], [], false]);
+
+    user(car, () => press('Weiter'));
+    prepare(0x17);
+    check('Am Auto: Warnung vor den Lampen für ABS und Airbag', /auch die für ABS und Airbag/.test(text()));
+    press('Test jetzt starten');
+    await idle();
+    const orders = (sim) => [...new Set(sim.requests.map((r) => r.request).filter((r) => /^(1[04] (?!89)|2[7EF]|3)/.test(r)))].sort();
+    eq('Am Auto: Tacho läuft durch und endet sauber', [/mit allen Bauteilen durch/.test(text()), /DEMO, alle Werte/.test(text()), rows().length > 0, car.sim.busy, car.sim.forbidden, WORKSHOP.leftover()], [true, false, true, [], [], false]);
+    eq('Am Auto: dabei nur die vier Befehle des Tests', orders(car.sim), ['31 B8 01 02', '31 B9 01 02', '31 BA 01 02', '32 B8 01 02']);
+    eq('Am Auto: Bremsen und Airbag nicht angesprochen', [0x03, 0x15].filter((n) => car.sim.touched.includes(n)), []);
+    view.leave();
     eq('Am Auto: Motor des Simulators unberührt', car.sim.opt.running, false);
+
+    // Meldet das Gateway den Tacho unter einer anderen Adresse, ist es nicht das geprüfte Auto.
+    car = await open({ real: true });
+    session = { bus: car.bus, demo: false, scanning: false };
+    const honest = env.getModules;
+    env.getModules = async (...args) => (await honest(...args)).map((m) => (m.number === 0x17 ? { ...m, address: 0x14 } : m));
+    view.reset();
+    view.draw();
+    await idle();
+    env.getModules = honest;
+    eq('Am Auto: Tacho unter fremder Adresse bleibt gesperrt', [startable(), changing(car.sim)], [[], 0]);
+
+    // Stopp und Verlassen beenden den Test auch am Auto.
+    for (const [label, end] of [['Stopp', () => press('Stopp')], ['Verlassen', () => view.leave()]]) {
+      car = await connect({ real: true }, false);
+      let n = 0;
+      user(car, () => { if (++n === 3) end(); });
+      await run(0x17);
+      eq(`Am Auto: ${label} beendet den Test`, [car.sim.work.map((w) => w.did), car.sim.busy, WORKSHOP.leftover()], [['gestartet', 'beendet'], [], false]);
+    }
+    car = await connect({ real: true, running: true }, false);
+    await run(0x17);
+    eq('Am Auto: bei laufendem Motor kein Start', [/Der Motor läuft/.test(text()), car.sim.work], [true, []]);
 
     // ---------- Ablauf in der Demo ----------
 

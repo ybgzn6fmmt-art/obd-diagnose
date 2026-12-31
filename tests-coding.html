@@ -45,14 +45,24 @@
     0x46: ['1K0DEMO959AK', '11000840057F00'],
   };
 
+  // Echte Teilenummern und Längen, Codierungen erfunden. off: dasselbe ohne das freigegebene Bit
+  const CAR = [
+    { id: 'scheinwerferreinigung', m: POWER, part: '3C0937049E', on: '01828A2100030100000200000300000000010A0B0C', off: '01808A2100030100000200000300000000010A0B0C' },
+    { id: 'radio', m: { number: 0x19, address: 0x1f }, part: '1K0907530K', on: '110B414003000000', off: '110B410003000000' },
+  ];
+
+  // mine: Steuergeräte aus CAR und die echten Freigaben. real: dazu ein Adapter, der kein Simulator ist, wie am echten Auto
   const open = async (options = {}, change) => {
-    const { volts = 12.8, asDemo = false, ...rest } = options;
+    const { volts = 12.8, asDemo = false, real = false, mine = real, ...rest } = options;
     const sim = new GolfSim({ virtual: true, writable: true, running: false, ...rest });
     if (!asDemo) for (const m of sim.modules) if (INVENTED[m.number]) Object.assign(m, { part: INVENTED[m.number][0], coding: bytes(INVENTED[m.number][1]) });
+    if (mine) for (const c of CAR) Object.assign(sim.modules.find((m) => m.number === c.m.number), { part: c.part, coding: bytes(c.on) });
     const at = sim._at.bind(sim);
     sim._at = (c) => (c === 'RV' ? [volts === null ? '?' : volts + 'V', 5] : at(c));
     if (change) change(sim);
-    const elm = new Elm(sim);
+    const shell = { clock: sim.clock, write: (t) => sim.write(t), close: () => sim.close() };
+    if (real) Object.assign(sim, { ondata: (t) => shell.ondata(t), onclose: () => shell.onclose() });
+    const elm = new Elm(real ? shell : sim);
     elm.timeScale = 0.03;
     await elm.reset();
     const bus = new VwBus(elm, sim.clock);
@@ -60,9 +70,45 @@
     let kept = '';
     const store = { load: () => kept, save: (all) => { kept = all; } };
     const unit = (m) => sim.modules.find((x) => x.addr === m.address);
-    return { sim, elm, bus, store, unit, value: (m) => hex(unit(m).coding), coder: new CodingBus(bus, { store, rules: RULES }) };
+    return { sim, elm, bus, store, unit, value: (m) => hex(unit(m).coding), coder: new CodingBus(bus, mine ? { store } : { store, rules: RULES }) };
   };
 
+  // Anfang eines Schreibbefehls, auch wenn er nie vollständig ankommt
+  const BEGIN = /^(?:STPX.*D:)?[01][0-9A-F]00..3B/;
+  // Was außer den bekannten Leseanfragen vollständig ankam
+  const writes = (c) => c.sim.requests.filter((r) => !/^(10 89|1A 9[ABF]|21 01)$/.test(r.request)).map((r) => `${hex([r.module])} ${r.request}`);
+  const quiet = (c) => !writes(c).length && !c.sim.written.length && !c.sim.forbidden.length && !c.sim.commands.some((x) => BEGIN.test(x));
+
+  const setCode = (number, code, part) => (s) => Object.assign(s.modules.find((m) => m.number === number), { coding: bytes(code) }, part && { part });
+  const onWrite = (work, number = 0x46) => (s) => { const m = s.modules.find((x) => x.number === number); const answer = m._answer.bind(m); m._answer = (q) => (q[0] === 0x3b ? work(m, q, answer) : answer(q)); };
+
+  // Zieht den Adapter nach n Befehlen ab, gezählt ab dem ersten Teil des ersten Schreibbefehls. Liefert, wie viele es waren.
+  const pull = (c, n = Infinity) => {
+    const request = c.sim._request.bind(c.sim);
+    let count = 0;
+    c.sim._request = (cmd, t) => {
+      if (count || BEGIN.test(cmd)) count++;
+      const r = request(cmd, t);
+      if (count === n) queueMicrotask(() => c.sim.unplug());
+      return r;
+    };
+    return () => count;
+  };
+
+  // Was vor dem Schreiben alles abbrechen muss
+  const hurdles = (number) => [
+    ['Batterie schwach', { volts: 12.4 }, null, /^Die Batterie ist mit 12,4 V zu schwach/],
+    ['Spannung nicht messbar', { volts: null }, null, /^Die Spannung lässt sich nicht messen/],
+    ['Motor läuft', { running: true }, null, /^Der Motor läuft/],
+    ['Drehzahl nicht lesbar', {}, (s) => { s.modules.find((m) => m.number === 1).blocks = false; }, /^Die Drehzahl lässt sich nicht lesen/],
+    ['Speicher voll', {}, (s) => { s.full = true; }, /^Die Sicherung ließ sich nicht speichern/],
+    ['Zweimal verschieden gelesen', {}, (s) => {
+      const m = s.modules.find((x) => x.number === number); const answer = m._answer.bind(m); let n = 0;
+      m._answer = (q) => { const r = answer(q); if (q[1] === 0x9a && n++ % 2) r[16] ^= 1; return r; };
+    }, /^Zweimal gelesen/],
+  ];
+
+  localStorage.removeItem('obd-codierung-offen');
   try {
     // ---------- Aufbau der Antworten, mit Beispielen aus echten Autos (Quellen in CODIEREN.md) ----------
 
@@ -153,6 +199,298 @@
       eq('Am echten Adapter: dabei gar nichts gesendet', [sim.commands.length, sim.written], [count, []]);
       await bus._open(COMFORT.address);
       eq('Am echten Adapter: auch der unterste Schritt ist gesperrt', [(await caught(coder._send([0x3b, 0x9a, 0]))).message, sim.written, sim.requests.some((r) => r.request.startsWith('3B'))], ['Dieser Befehl ist hier gesperrt.', [], false]);
+    }
+
+    // ---------- Am Auto freigegeben ----------
+
+    const { RELEASED, fixState } = CODING;
+    const GATE = CAR[1].m;
+    const GOLF = { stn: true, golf: true }; // Adapter und Eigenheiten wie am echten Auto
+    const NOT_HERE = 'Diese Funktion ist für dein Steuergerät nicht freigegeben.';
+    const LOCKED = 'Diese Einstellung ist am Auto noch gesperrt.';
+    const spaced = (b) => b.map((x) => hex([x])).join(' ');
+    const flip = (code, byte, mask) => hex(bytes(code).map((b, i) => (i === byte ? b ^ mask : b)));
+    // Schreibbefehl, wie ihn das simulierte Steuergerät verlangt: Werkstattkennung, Softwarestand, Art, Länge, Codierung, FF
+    const message = (code) => bytes(`3B9A0181C8F630393030303110${hex([code.length / 2 + 1])}${code}FF`);
+
+    eq('Freigegeben sind genau diese zwei Bits', RELEASED.map((r) => [r.id, r.number, r.address, r.kind, r.length, r.part.source, `${r.byte}.${r.bit}`, r.never.map((b) => `${b.byte}.${b.bit}`)]),
+      [['scheinwerferreinigung', 0x09, 0x20, 'long', 21, '^3C0937049E$', '1.1', ['0.1', '3.4']], ['radio', 0x19, 0x1f, 'long', 8, '^1K0907530K$', '3.6', []]]);
+    eq('Freigegeben ist nie Motor, Bremsen, Airbag, Lenkrad, Wegfahrsperre oder Lenkung, weder Nummer noch Adresse', RELEASED.filter((r) => [0x01, 0x03, 0x15, 0x16, 0x25, 0x44].includes(r.number)
+      || !READABLE.includes(r.number) || [0x01, 0x03, 0x05, 0x09, 0x14, 0x2c].includes(r.address) || !/^https:\/\//.test(r.source)).map((r) => r.id), []);
+
+    for (const { id, m, on, off } of CAR) {
+      for (const [how, options] of [['', {}], [', OBDLink und echter Golf', GOLF]]) {
+        const c = await open({ real: true, ...options });
+        const rest = () => c.sim.modules.filter((x) => x.number !== m.number).map((x) => hex(x.coding)).join(' ');
+        const untouched = rest();
+        const saved = []; const steps = []; const { save } = c.store;
+        c.store.save = (all) => { saved.push(c.sim.written.length); save(all); };
+        const onStep = (s) => queueMicrotask(() => steps.push([s, !!c.bus.working])); // 'read' kommt, noch während fix() aufgerufen wird
+        for (const [wish, from, to] of [[false, on, off], [true, off, on]]) {
+          const name = `${id} ${wish ? 'wieder anmelden' : 'abmelden'}${how}`;
+          for (const list of [c.sim.requests, c.sim.written, saved, steps]) list.length = 0;
+          const e = await caught(c.coder.fix(m, id, wish, { onStep }));
+          const r = e.result || {};
+          eq(`Am Auto ${name}`, [e.message, r.changed, r.stopped, c.value(m), r.before && r.before.text, r.after && r.after.text], ['kein Fehler', true, false, to, from, to]);
+          eq(`${name}: genau zwei Schreibbefehle, zuerst der unveränderte`, writes(c), [from, to].map((code) => `${hex([m.number])} ${spaced(message(code))}`));
+          eq(`${name}: vor jedem Schreiben gesichert`, [saved, CODING.parseBackup(c.store.load()).slice(-2).map((b) => b.text), r.backup && r.backup.text], [[0, 1], [from, from], from]);
+          eq(`${name}: Schritte gemeldet, Trennen dabei gesperrt und danach frei`, [steps, c.bus.working], [[['read', true], ['trial', true], ['change', true]], null]);
+        }
+        eq(`${id}${how}: sonst nichts verändert`, [rest() === untouched, c.sim.forbidden, c.sim.stats.unclosed, c.sim.stats.sequenceErrors, c.sim.stats.badLength, c.coder.writable, c.coder.ticket], [true, [], 0, 0, 0, false, null]);
+      }
+
+      const c = await open({ real: true });
+      const steps = [];
+      const e = await caught(c.coder.fix(m, id, true, { onStep: (s) => steps.push(s) }));
+      eq(`${id} schon angemeldet: nichts geschrieben`, [e.result && e.result.changed, e.result && e.result.stopped, steps, quiet(c), c.value(m), c.bus.working], [false, false, ['read'], true, on, null]);
+      c.unit(m).coding = bytes(off);
+      eq(`${id} schon abgemeldet: nichts geschrieben`, [(await caught(c.coder.fix(m, id, false))).result.changed, quiet(c), c.value(m)], [false, true, off]);
+      const low = await open({ real: true, volts: 12.5 });
+      await low.coder.restore(m, { ...await low.coder.read(m), bytes: bytes(off) });
+      eq(`${id}: 12,5 V reichen, und eine Sicherung mit nur diesem Unterschied geht`, low.value(m), off);
+    }
+
+    // Alles andere bleibt gesperrt
+    {
+      const c = await open({ real: true });
+      const codes = () => c.sim.modules.map((x) => hex(x.coding)).join(' ');
+      const unchanged = codes();
+      const [washer, radio] = CAR;
+      const now = await c.coder.read(POWER);
+      const gate = await c.coder.read(GATE);
+      const count = c.sim.commands.length;
+      const passed = [];
+      for (const [number, address] of [
+        [0x46, 0x21], [0x42, 0x22], [0x52, 0x23], [0x17, 0x07], [0x08, 0x08], [0x69, 0x2b], [0x01, 0x01], [0x44, 0x09], // andere Steuergeräte
+        [0x09, 0x1f], [0x09, 0x21], [0x09, 0x01], [0x09], [0x19, 0x20], [0x19, 0x01], [0x19], // richtige Nummer, falsche Adresse
+        [0x46, 0x20], [0x01, 0x20], [undefined, 0x20], [0x46, 0x1f], [0x17, 0x1f], [undefined, 0x1f], // richtige Adresse, falsche Nummer
+      ]) {
+        const m = { number, address };
+        const tries = { probe: () => c.coder.probe(m), restore: () => c.coder.restore(m, { ...now, number, bytes: bytes(washer.off) }) };
+        for (const { id } of CAR) Object.assign(tries, { ['change ' + id]: () => c.coder.change(m, { [id]: false }), ['fix ' + id]: () => c.coder.fix(m, id, false) });
+        for (const [name, work] of Object.entries(tries)) {
+          const e = await caught(work());
+          if (!(e instanceof CodingError) || e.state !== 'nothing' || !/^Das Schreiben ist abgeschaltet/.test(e.message)) passed.push(`${number}/${address} ${name}: ${e.message}`);
+        }
+      }
+      eq('Andere Steuergeräte und vertauschte Adressen: gesperrt, dabei gar nichts gesendet', [passed, c.sim.commands.length - count, c.bus.working], [[], 0, null]);
+
+      for (const r of WRITE_LIST.filter((x) => x.length === now.bytes.length)) {
+        const is = ((now.bytes[r.byte] >> r.bit) & 1) === 1;
+        const [other, same, there] = [await caught(c.coder.change(POWER, { [r.id]: !is })), await caught(c.coder.change(POWER, { [r.id]: is })), await caught(c.coder.change(GATE, { [r.id]: !is }))];
+        eq(`Am Auto weiter gesperrt: ${r.id}`, [other.message, same.result && same.result.changed, there.message, quiet(c)], [LOCKED, false, NOT_HERE, true]);
+      }
+
+      const more = (reading, code) => ({ ...reading, bytes: bytes(code) });
+      const wide = new CodingBus(c.bus, { store: c.store, rules: [{ id: 'weit', number: 0x09, kind: 'long', length: 21, part: /./, byte: 2, bit: 1 }, ...RELEASED] });
+      for (const [name, work, want] of [
+        ['freigegebenes Bit zusammen mit einem anderen', () => c.coder.change(POWER, { scheinwerferreinigung: false, komfortblinken: false }), LOCKED],
+        ['fremde Erlaubnisliste', () => wide.change(POWER, { weit: false }), LOCKED],
+        ['unbekannte Korrektur', () => c.coder.fix(POWER, 'gibtsnicht', false), 'Diese Korrektur gibt es nicht.'],
+        ['Funktion aus der Erlaubnisliste als Korrektur', () => c.coder.fix(POWER, 'komfortblinken', false), 'Diese Korrektur gibt es nicht.'],
+        ['Radio im Bordnetz', () => c.coder.fix(POWER, 'radio', false), NOT_HERE],
+        ['Scheinwerferreinigung im Gateway', () => c.coder.fix(GATE, 'scheinwerferreinigung', false), NOT_HERE],
+        ['Sicherung mit einem Bit mehr, Bordnetz', () => c.coder.restore(POWER, more(now, flip(washer.off, 2, 0x02))), LOCKED],
+        ['Sicherung mit einem Bit mehr, Gateway', () => c.coder.restore(GATE, more(gate, flip(radio.off, 3, 0x20))), LOCKED],
+        ['Sicherung mit nur einem anderen Bit', () => c.coder.restore(POWER, more(now, flip(washer.on, 20, 0x01))), LOCKED],
+        ['Sicherung mit Xenon', () => c.coder.restore(POWER, more(now, flip(washer.on, 0, 0x02))), LOCKED],
+        ['Sicherung mit einem Wert über 255', () => c.coder.restore(POWER, { ...now, bytes: now.bytes.map((b, i) => (i === 1 ? b + 256 : b)) }), LOCKED],
+        ['zu kurze Sicherung', () => c.coder.restore(POWER, { ...now, bytes: now.bytes.slice(1) }), 'Die Sicherung passt nicht zu diesem Steuergerät.'],
+        ['Sicherung vom anderen Steuergerät', () => c.coder.restore(GATE, now), 'Die Sicherung passt nicht zu diesem Steuergerät.'],
+        ['letzte Prüfung, egal woher die Codierung kommt', () => c.coder._guarded(POWER, (x) => x.bytes.map((b, i) => (i === 1 ? b ^ 0x06 : b))), LOCKED],
+      ]) {
+        const e = await caught(work());
+        eq(`Gesperrt: ${name}`, [e.message, e.state, quiet(c), c.coder.ticket], [want, 'nothing', true, null]);
+      }
+      eq('Danach steht überall noch dasselbe drin', codes(), unchanged);
+    }
+
+    // Andere Teilenummer oder andere Länge
+    for (const [{ id, m, on, off }, part, code] of [
+      [CAR[0], '3C0937049AE', CAR[0].on], [CAR[0], '3C0937049AE', CAR[0].on + '0000'], [CAR[0], '3C0937049E', CAR[0].on + '0000'], [CAR[0], '3C0937049E', CAR[0].on.slice(0, -2)],
+      [CAR[1], '1K0907530L', CAR[1].on], [CAR[1], '1K0907530K', CAR[1].on + '00'], [CAR[1], '1K0907530K', CAR[1].on.slice(0, -2)],
+    ]) {
+      const c = await open({ real: true }, setCode(m.number, code, part));
+      const now = await c.coder.read(m);
+      const without = now.bytes.map((b, i) => b ^ bytes(on)[i] ^ bytes(off)[i]);
+      const states = [];
+      for (const work of [() => c.coder.fix(m, id, false), () => c.coder.fix(m, id, true), () => c.coder.change(m, { [id]: false }), () => c.coder.change(m, { komfortblinken: false }), () => c.coder.probe(m), () => c.coder.restore(m, { ...now, bytes: without }), () => c.coder.restore(m, now)]) {
+        const e = await caught(work());
+        states.push(e instanceof CodingError ? e.state : e.message);
+      }
+      eq(`${part} mit ${code.length / 2} Byte: gesperrt`, [states, quiet(c), c.value(m), fixState(id, now)], [Array(7).fill('nothing'), true, code, { fits: false, on: null, blocked: false }]);
+    }
+
+    // Der unterste Schritt: Die Sperre geht nur für genau eine Nachricht auf, und nur ein Mal.
+    for (const { id, m, on, off } of CAR) {
+      const c = await open({ real: true });
+      const send = async (payload) => { await CODING.openSession(c.bus, m.address); return (await caught(c.coder._send(payload))).message; };
+      const no = 'Dieser Befehl ist hier gesperrt.';
+      eq(`${id}, direkt gesendet: ohne Freigabe gesperrt`, [await send(message(on)), await send(message(off)), quiet(c)], [no, no, true]);
+      c.coder.ticket = hex(message(on));
+      eq(`${id}, direkt gesendet: anderer Inhalt gesperrt, und die Freigabe ist verbraucht`, [await send(message(off)), c.coder.ticket, await send(message(on)), quiet(c)], [no, null, no, true]);
+      c.coder.ticket = '14FF00';
+      eq(`${id}, direkt gesendet: nie ein anderer Dienst`, [await send([0x14, 0xff, 0x00]), quiet(c)], [no, true]);
+      c.coder.ticket = hex(message(on));
+      eq(`${id}, direkt gesendet: nur ein Mal`, [await send(message(on)), await send(message(on)), c.sim.written.length], ['kein Fehler', no, 1]);
+      await c.coder.fix(m, id, false);
+      eq(`${id}, direkt gesendet: nach der Korrektur wieder gesperrt`, [c.coder.ticket, await send(message(off)), await send(message(on)), c.sim.written.length, c.value(m)], [null, no, no, 3, off]);
+    }
+
+    // Mit Xenon ist die Scheinwerferreinigung Pflicht.
+    for (const [name, byte, mask] of [['Byte 0 Bit 1', 0, 0x02], ['Byte 3 Bit 4', 3, 0x10]]) {
+      for (const [where, options] of [['am Auto', { real: true }], ['im Simulator', { mine: true }]]) {
+        const { id, on, off } = CAR[0];
+        const [xenon, bare] = [on, off].map((code) => flip(code, byte, mask));
+        const c = await open(options, setCode(0x09, xenon));
+        const now = await c.coder.read(POWER);
+        const said = [];
+        for (const work of [() => c.coder.fix(POWER, id, false), () => c.coder.change(POWER, { [id]: false }), () => c.coder.restore(POWER, { ...now, bytes: bytes(bare) }), () => c.coder.restore(POWER, { ...now, bytes: bytes(off) })]) {
+          const e = await caught(work());
+          said.push(e.state === 'nothing' && /^Im Bordnetz ist Xenon angemeldet/.test(e.message) ? 'nein' : e.message);
+        }
+        eq(`Xenon in ${name}, ${where}: abmelden abgelehnt`, [said, quiet(c), c.value(POWER), fixState(id, now)], [Array(4).fill('nein'), true, xenon, { fits: true, on: true, blocked: true }]);
+        c.unit(POWER).coding = bytes(bare);
+        const e = await caught(c.coder.fix(POWER, id, true));
+        eq(`Xenon in ${name}, ${where}: wieder anmelden geht`, [e.message, c.value(POWER), c.sim.written.map((w) => w.coding)], ['kein Fehler', xenon, [bare, xenon]]);
+      }
+    }
+
+    // Abgebrochen, abgelehnt, angehalten
+    const REFUSE = () => [0x7f, 0x3b, 0x33];
+    for (const { id, m, on, off } of CAR) {
+      for (const [name, options, change, pattern] of hurdles(m.number)) {
+        const c = await open({ real: true, ...options }, change);
+        if (c.sim.full) c.store.save = () => { throw new Error('voll'); };
+        const e = await caught(c.coder.fix(m, id, false));
+        check(`${id}, vorher abgebrochen: ${name}`, e instanceof CodingError && e.state === 'nothing' && pattern.test(e.message) && quiet(c) && c.value(m) === on && c.bus.working === null, e.message);
+      }
+
+      let part = 0;
+      for (const [name, work, want] of [
+        ['Probelauf abgelehnt: kein zweiter Versuch', REFUSE, ['nothing', true, 1, [], on]],
+        ['Änderung abgelehnt', (x, q, answer) => (part++ ? REFUSE() : answer(q)), ['nothing', true, 2, [on], on]],
+        ['Probelauf bestätigt, aber anderes gespeichert: keine Änderung danach', (x) => { x.coding = bytes(flip(on, 2, 0x40)); return [0x7b, 0x9a]; }, ['different', false, 1, [], flip(on, 2, 0x40)]],
+      ]) {
+        const c = await open({ real: true }, onWrite(work, m.number));
+        const e = await caught(c.coder.fix(m, id, false));
+        eq(`${id}, ${name}`, [e.state, /Grund 33/.test(e.message), writes(c).length, c.sim.written.map((w) => w.coding), c.value(m), e.backup && e.backup.text, c.bus.working], [...want, on, null]);
+      }
+
+      for (const [name, after, wrote, steps] of [['vor dem Probelauf', 0, [], ['read']], ['vor der Änderung', 1, [on], ['read', 'trial']]]) {
+        const c = await open({ real: true });
+        let asked = 0; const seen = [];
+        const r = (await caught(c.coder.fix(m, id, false, { stopped: () => asked++ >= after, onStep: (s) => seen.push(s) }))).result || {};
+        eq(`${id}, angehalten ${name}`, [r.stopped, r.changed, c.sim.written.map((w) => w.coding), c.value(m), seen, c.bus.working], [true, false, wrote, on, steps, null]);
+      }
+
+      const c = await open({ real: true });
+      const e = await caught(c.coder.fix(m, id, false, { onStep: (s) => { if (s === 'change') throw new Error('Anzeige kaputt'); } }));
+      eq(`${id}, Fehler in der Oberfläche: Trennen wieder frei, Codierung unverändert`, [e.message, e.state, c.bus.working, c.value(m)], ['Anzeige kaputt Es ist nichts geändert.', 'nothing', null, on]);
+
+      // Etwas anderes gespeichert: Genau der Stand von davor darf zurück, auch nach neuem Verbinden, und nur bis er wieder drinsteht.
+      let writing = 0;
+      const odd = await open({ real: true }, onWrite((x, q, answer) => { if (writing++) return answer(q); x.coding = bytes(flip(on, 2, 0x40)); return [0x7b, 0x9a]; }, m.number));
+      const { state, backup } = await caught(odd.coder.fix(m, id, false));
+      const near = await caught(odd.coder.restore(m, { ...backup, bytes: bytes(flip(on, 2, 0x20)) }));
+      const back = await caught(new CodingBus(odd.bus, { store: odd.store }).restore(m, backup));
+      eq(`${id}, etwas anderes gespeichert: nur der alte Stand lässt sich zurückschreiben`, [state, near.message, back.message, odd.value(m)], ['different', LOCKED, 'kein Fehler', on]);
+      odd.unit(m).coding = bytes(flip(on, 2, 0x40));
+      eq(`${id}, danach gilt die Sperre wieder`, [(await caught(odd.coder.restore(m, backup))).message, odd.value(m)], [LOCKED, flip(on, 2, 0x40)]);
+
+      // Alles, was mit hinausgeht, muss zweimal gleich gelesen sein: hier Werkstattkennung und das Ende hinter der Codierung.
+      for (const [name, at, want] of [['Werkstattkennung', 2, /^Zweimal gelesen/], ['Ende hinter der Codierung', null, /^Zweimal gelesen/]]) {
+        const c = await open({ real: true }, (s) => {
+          const u = s.modules.find((x) => x.number === m.number); const answer = u._answer.bind(u); let n = 0;
+          u._answer = (q) => { const r = answer(q); if (q[1] === 0x9a && q[0] === 0x1a && n++ % 2) { if (at === null) r[r.length - 1] = 0x55; else r[at] ^= 1; } return r; };
+        });
+        const e = await caught(c.coder.fix(m, id, false));
+        eq(`${id}, verfälscht gelesen (${name}): nichts geschrieben`, [want.test(e.message), e.state, quiet(c)], [true, 'nothing', true]);
+      }
+      const tailed = await open({ real: true }, (s) => { const u = s.modules.find((x) => x.number === m.number); const answer = u._answer.bind(u); u._answer = (q) => (q[0] === 0x1a && q[1] === 0x9a ? [...answer(q), 1, 2, 3] : answer(q)); });
+      eq(`${id}, Unbekanntes hinter der Codierung: nichts geschrieben`, [(await caught(tailed.coder.fix(m, id, false))).message, quiet(tailed)], ['Hinter der Codierung steht etwas Unbekanntes. Es ist nichts geändert.', true]);
+
+      // Spannung fällt erst nach der ersten Messung.
+      const sag = await open({ real: true });
+      const rv = sag.elm.voltage.bind(sag.elm); let measured = 0;
+      sag.elm.voltage = async () => (++measured > 3 ? 12.1 : rv());
+      const sagged = await caught(sag.coder.fix(m, id, false));
+      eq(`${id}, Spannung fällt kurz vor der Änderung: nicht geändert`, [measured, /12,1 V/.test(sagged.message), sagged.state, sag.sim.written.map((w) => w.coding), sag.value(m)], [4, true, 'nothing', [on], on]);
+
+      // Bluetooth-Fehler des Browsers haben auch eine Zahl in code und sind trotzdem keine Ablehnung.
+      const flaky = await open({ real: true });
+      const raw = flaky.bus._raw.bind(flaky.bus); let hits = 0;
+      flaky.bus._raw = (tx, b, ...more) => { if (b[3] === 0x3b && ++hits === 1) throw new DOMException('GATT operation failed', 'NetworkError'); return raw(tx, b, ...more); };
+      const blip = await caught(flaky.coder.fix(m, id, false));
+      eq(`${id}, Bluetooth-Fehler beim Schreiben: keine erfundene Ablehnung`, [hits, blip.state, /abgelehnt|Grund/.test(blip.message), flaky.value(m)], [1, 'nothing', false, on]);
+
+      // Über neun Minuten Stillstand mitten im Schreiben: Der Adapter hat alles vergessen, dann darf nichts an die falsche Stelle gehen.
+      const asleep = await open({ real: true, ...GOLF });
+      const say = asleep.bus._raw.bind(asleep.bus); let parts = 0;
+      asleep.bus._raw = async (tx, b, ...more) => {
+        if ((b[0] >> 4) === 0 && tx !== 0x200 && ++parts === 2) await asleep.sim.clock.sleep(11 * 60000);
+        return say(tx, b, ...more);
+      };
+      const from = asleep.sim.commands.length;
+      const late = await caught(asleep.coder.fix(m, id, false));
+      const waked = asleep.sim.commands.slice(from);
+      eq(`${id}, langer Stillstand mitten im Schreiben: nichts halb geschrieben, keine Nachricht im falschen Format`, [parts >= 2, late.state, asleep.value(m), asleep.sim.written.length, CODING.unfinished()], [true, 'nothing', on, 0, []]);
+
+      const twice = await open({ real: true });
+      const running = twice.coder.fix(m, id, false);
+      const second = await caught(twice.coder.fix(m, id, true));
+      const held = !!twice.bus.working;
+      await running;
+      eq(`${id}, zweiter Vorgang gleichzeitig: abgelehnt, der erste läuft geschützt zu Ende`, [/läuft gerade noch/.test(second.message), second.state, held, twice.sim.written.length, twice.value(m), twice.bus.working], [true, 'nothing', true, 2, off, null]);
+    }
+
+    // Störungen: Die Meldung muss zum wirklichen Zustand passen, und es steht immer die alte oder die neue Codierung drin.
+    for (const { id, m, on, off } of CAR) {
+      for (const [how, options] of [['', {}], [', OBDLink und echter Golf', GOLF]]) {
+        const judge = async (c) => {
+          const e = await caught(c.coder.fix(m, id, false));
+          const now = c.value(m); const list = c.sim.written.map((w) => w.coding);
+          const state = e.result ? 'fertig' : e.state || (c.elm.closed ? 'getrennt' : 'ohne Angabe');
+          const honest = { fertig: now === off && !!e.result && e.result.changed && e.result.after.text === off, nothing: now === on, unknown: now === on || now === off, getrennt: now === on }[state];
+          const planned = list.length <= 2 && list.every((code, i) => code === [on, off][i]) && now === (list[list.length - 1] || on) && c.sim.written.every((w) => w.module === m.number) && writes(c).length <= 2;
+          return { state, now, wrong: honest && planned && c.bus.working === null && !c.sim.forbidden.length ? null : `${state}, ${list.length} Mal geschrieben, ${now}: ${e.message}` };
+        };
+        let tally = {}; const lies = [];
+        for (let seed = 1; seed <= 60; seed++) {
+          let c;
+          try { c = await open({ real: true, drop: [0.03, 0.06, 0.12][seed % 3], seed, ...options }); } catch (e) { continue; }
+          const v = await judge(c);
+          tally[v.state] = (tally[v.state] || 0) + 1;
+          if (v.wrong) lies.push(`${seed}: ${v.wrong}`);
+        }
+        check(`${id}, verlorene Nachrichten${how}: Meldung stimmt immer (${JSON.stringify(tally)})`, !lies.length && tally.fertig > 10, lies.join(' | '));
+
+        tally = {}; lies.length = 0;
+        const whole = await open({ real: true, ...options });
+        const count = pull(whole);
+        await judge(whole);
+        const ends = [];
+        for (let n = 1; n <= count(); n++) {
+          const c = await open({ real: true, ...options });
+          pull(c, n);
+          const v = await judge(c);
+          ends.push(v.now === off ? 'n' : 'a');
+          tally[v.state] = (tally[v.state] || 0) + 1;
+          if (v.wrong) lies.push(`${n}: ${v.wrong}`);
+        }
+        check(`${id}, Adapter nach jedem der ${ends.length} Befehle abgezogen${how}: nie halb geschrieben (${JSON.stringify(tally)})`, !lies.length && /^a+n+$/.test(ends.join('')) && tally.unknown > 5, `${ends.join('')} ${lies.join(' | ')}`);
+      }
+    }
+
+    // Anzeige
+    {
+      const c = await open({ real: true });
+      const [washer, radio] = [await c.coder.read(POWER), await c.coder.read(GATE)];
+      const no = { fits: false, on: null, blocked: false };
+      eq('Zustand einer Korrektur: nicht gelesen', [fixState('radio', null), fixState('radio', undefined), fixState('radio', { ...radio, kind: 'none', bytes: [] })], [null, null, null]);
+      eq('Zustand einer Korrektur: angemeldet und abgemeldet', [fixState('scheinwerferreinigung', washer), fixState('scheinwerferreinigung', { ...washer, bytes: bytes(CAR[0].off) }), fixState('radio', radio), fixState('radio', { ...radio, bytes: bytes(CAR[1].off) })], [true, false, true, false].map((on) => ({ fits: true, on, blocked: false })));
+      eq('Zustand einer Korrektur: passt nicht', [fixState('radio', washer), fixState('scheinwerferreinigung', radio), fixState('gibtsnicht', radio), fixState('komfortblinken', washer), fixState('radio', { ...radio, address: undefined }), fixState('radio', { ...radio, address: 0x20 }), fixState('radio', { ...radio, number: 0x09 }), fixState('radio', { ...radio, kind: 'short' }), fixState('radio', { ...radio, part: '1K0907530L' })], Array(9).fill(no));
+      eq('Zustand einer Korrektur: Xenon sperrt auch abgemeldet', [[0, 0x02], [3, 0x10]].map(([byte, mask]) => fixState('scheinwerferreinigung', { ...washer, bytes: bytes(flip(CAR[0].off, byte, mask)) })), Array(2).fill({ fits: true, on: false, blocked: true }));
     }
 
     // ---------- Erlaubnisliste ----------
@@ -259,8 +597,9 @@
       };
       const view = CODINGVIEW(env);
       const q = (s) => box.querySelector(s);
-      const states = () => Object.fromEntries([...box.querySelectorAll('.fn')].map((r) => [r.dataset.id, r.querySelector('.fn-state').textContent]));
-      const marked = () => [...box.querySelectorAll('.fn')].filter((r) => /Ungeprüft/.test(r.querySelector('summary').textContent)).map((r) => r.dataset.id);
+      // Die Korrekturen darüber prüft tests-fixes.html.
+      const states = () => Object.fromEntries([...box.querySelectorAll('#coding-functions .fn')].map((r) => [r.dataset.id, r.querySelector('.fn-state').textContent]));
+      const marked = () => [...box.querySelectorAll('#coding-functions .fn')].filter((r) => /Ungeprüft/.test(r.querySelector('summary').textContent)).map((r) => r.dataset.id);
       view.draw();
       eq('Ohne Auto: alle Funktionen, kein Zustand, kein Lesen', [Object.keys(states()).length, new Set(Object.values(states())).size, q('#coding-read').hidden, q('#coding-copy').hidden, q('.area-back').hidden], [29, 1, true, true, false]);
       eq('Ohne Auto: ohne belegte Stelle als ungeprüft gekennzeichnet', marked(), LIST.filter((f) => !f.spots.some((s) => s.sure)).map((f) => f.id));
@@ -275,14 +614,14 @@
       check('Gelesen: zeigt, was sich ändern würde', /AusschaltenEs würde sich ändern: Byte 2 von 0A auf 08\./.test(q('[data-id=komfortblinken]').textContent), q('[data-id=komfortblinken]').textContent);
       eq('Sicherung aus der Oberfläche ist vollständig', [q('#coding-copy').hidden, (q('#coding-copy').click(), CODING.parseBackup(copied).map((b) => hex([b.number])).join(' ')), /DEMO/.test(copied), /WVW|ZZZ/.test(copied)], [false, '09 46 42 52 17 19'.split(' ').sort().join(' '), true, false]);
       eq('Oberfläche: nur gelesen', [car.sim.written, car.sim.forbidden, car.sim.requests.filter((r) => !/^(10 89|1A 9[ABF])$/.test(r.request)).length, car.sim.stats.unclosed], [[], [], 0, 0]);
-      eq('Oberfläche: nur Knöpfe zum Lesen, Kopieren und Zurückgehen', [...box.querySelectorAll('button, input, select, textarea, form')].map((b) => b.id || b.className), ['area-back quiet', 'coding-read', 'coding-copy']);
+      eq('Oberfläche, außer bei den Korrekturen: nur Knöpfe zum Lesen, Kopieren und Zurückgehen', [...box.querySelectorAll('button, input, select, textarea, form')].filter((b) => !b.closest('#coding-fixes')).map((b) => b.id || b.className), ['area-back quiet', 'coding-read', 'coding-copy']);
 
       // Fremdes Bordnetz: nichts raten
       car = await open({ asDemo: true, writable: false }, (s) => Object.assign(s.modules.find((m) => m.number === 0x09), { part: '3C0937049AJ', text: '<img src=x onerror=alert(1)>' }));
       session = { ...session, bus: car.bus };
       view.reset();
       await view.read();
-      check('Fremdes Bordnetz: unbekannt, ungeprüft, mit Begründung', states().komfortblinken === 'Unbekannt' && marked().includes('komfortblinken') && /3C0937049AJ mit 23 Byte Codierung ist die Stelle nicht bekannt/.test(q('[data-id=komfortblinken]').textContent));
+      check('Fremdes Bordnetz: unbekannt, ungeprüft, mit Begründung', states().komfortblinken === 'Unbekannt' && marked().includes('komfortblinken') && /3C0937049AJ mit 21 Byte Codierung ist die Stelle nicht bekannt/.test(q('[data-id=komfortblinken]').textContent));
       eq('Text aus dem Auto wird nie zu HTML', box.querySelectorAll('img').length, 0);
 
       // Trennen während des Lesens: das alte Ergebnis bleibt, Halbes zählt nicht
@@ -327,17 +666,7 @@
     for (const id of ['fremd', 'lang', 'gibtsnicht']) eq(`Nicht freigegeben: ${id}`, (await caught(car.coder.change(COMFORT, { [id]: true }))).message, 'Diese Funktion ist für dein Steuergerät nicht freigegeben.');
 
     // Vor dem Schreiben abgebrochen: nichts gesendet, nichts verändert
-    for (const [name, options, change, pattern] of [
-      ['Batterie schwach', { volts: 12.1 }, null, /^Die Batterie ist mit 12,1 V zu schwach/],
-      ['Spannung nicht messbar', { volts: null }, null, /^Die Spannung lässt sich nicht messen/],
-      ['Motor läuft', { running: true }, null, /^Der Motor läuft/],
-      ['Drehzahl nicht lesbar', {}, (s) => { s.modules.find((m) => m.number === 1).blocks = false; }, /^Die Drehzahl lässt sich nicht lesen/],
-      ['Speicher voll', {}, (s) => { s.full = true; }, /^Die Sicherung ließ sich nicht speichern/],
-      ['Zweimal verschieden gelesen', {}, (s) => {
-        const m = s.modules.find((x) => x.number === 0x46); const answer = m._answer.bind(m); let n = 0;
-        m._answer = (q) => { const r = answer(q); if (q[1] === 0x9a && n++) r[16] ^= 1; return r; };
-      }, /^Zweimal gelesen/],
-    ]) {
+    for (const [name, options, change, pattern] of hurdles(0x46)) {
       car = await open(options, change);
       if (car.sim.full) car.store.save = () => { throw new Error('voll'); };
       const e = await caught(car.coder.change(COMFORT, { a: true }));
@@ -346,7 +675,6 @@
 
     // ---------- Störungen beim Schreiben ----------
 
-    const onWrite = (work) => (s) => { const m = s.modules.find((x) => x.number === 0x46); const answer = m._answer.bind(m); m._answer = (q) => (q[0] === 0x3b ? work(m, q, answer) : answer(q)); };
     for (const [name, change, want] of [
       ['lehnt ab', onWrite(() => [0x7f, 0x3b, 0x22]), ['nothing', '11000840057F00']],
       ['sagt ja, speichert aber nichts', onWrite(() => [0x7b, 0x9a]), ['nothing', '11000840057F00']],
@@ -406,14 +734,7 @@
     const ends = [];
     for (let n = 1; n <= 9; n++) {
       const c = await open();
-      const request = c.sim._request.bind(c.sim);
-      let left = null;
-      c.sim._request = (cmd, t) => {
-        if (left === null && /^[01][0-9A-F]00..3B/.test(cmd)) left = n;
-        const r = request(cmd, t);
-        if (left !== null && --left === 0) queueMicrotask(() => c.sim.unplug());
-        return r;
-      };
+      pull(c, n);
       const v = await verdict(c);
       ends.push(c.value(POWER) === NEW ? 'neu' : 'alt');
       tally[v.state] = (tally[v.state] || 0) + 1;
@@ -422,6 +743,7 @@
     check(`Adapter mitten im Schreiben abgezogen: nie halb geschrieben (${ends.join(' ')})`, !lies.length && tally.unknown > 5 && ends[0] === 'alt' && ends[4] === 'alt' && ends[8] === 'neu', lies.join(' | ') || JSON.stringify(tally));
   } catch (e) { check('Testlauf', false, e.stack || e); }
 
+  localStorage.removeItem('obd-codierung-offen');
   lines.push('', failed ? `${failed} FEHLGESCHLAGEN` : 'Alle Tests bestanden');
   show();
 })();

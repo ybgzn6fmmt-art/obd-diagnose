@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="light dark">
 <title>OBD Diagnose</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="style.css?v=12">
+<link rel="stylesheet" href="style.css?v=13">
 </head>
 <body>
 <header>
@@ -72,7 +72,7 @@
       </ul>
       <p id="diag" class="hint"></p>
     </div>
-    <p class="hint">Version 12</p>
+    <p class="hint">Version 13</p>
   </section>
 
   <!-- Standard-OBD2 -->
@@ -139,7 +139,7 @@
   <section id="view-extras" hidden>
     <div class="row"><h2>Extras</h2><button id="extras-back" class="quiet">Zurück</button></div>
     <div id="extras-list"></div>
-    <p class="hint">An deinem Auto liest die App hier nur, mit einer Ausnahme: Unter „Service“ kannst du Fehlercodes löschen. Alles andere, was etwas verändert oder bewegt, ist gesperrt und läuft bisher nur in der Demo.</p>
+    <p class="hint">An deinem Auto liest die App hier nur, mit drei Ausnahmen: Unter „Service“ kannst du Fehlercodes löschen, unter „Codieren“ die Scheinwerferreinigung und das alte Radio abmelden, und der „Stellgliedtest“ geht am Tacho. Alles andere, was etwas verändert oder bewegt, ist gesperrt und läuft bisher nur in der Demo.</p>
   </section>
 
   <section id="view-turbo" hidden>
@@ -159,13 +159,14 @@
   <section id="view-coding" hidden>
     <div class="row"><h2>Codieren</h2><button class="area-back quiet">Zurück</button></div>
     <div class="note">
-      <h3>Ändern ist noch gesperrt</h3>
-      <p>Die App liest hier nur. Ändern kommt erst dazu, wenn das Auslesen an deinem Auto zuverlässig geklappt hat.</p>
+      <h3>Das geht an deinem Auto</h3>
+      <p>Unter „Korrekturen“ kannst du zwei Dinge ändern: die Scheinwerferreinigung und das alte Radio abmelden. Alle anderen Einstellungen zeigt die App nur an.</p>
     </div>
     <p id="coding-status" role="status"></p>
     <button id="coding-read" class="main" hidden>Einstellungen lesen</button>
     <button id="coding-copy" hidden>Sicherung kopieren</button>
-    <p class="hint">„Ungeprüft“ heißt: Keine Quelle nennt die Einstellung für genau dieses Steuergerät. Die Anzeige kann dann falsch sein.</p>
+    <div id="coding-fixes"></div>
+    <p class="hint">Die folgenden Einstellungen zeigt die App nur an. „Ungeprüft“ heißt: Keine Quelle nennt die Einstellung für genau dieses Steuergerät. Die Anzeige kann dann falsch sein.</p>
     <div id="coding-functions"></div>
     <h3 id="coding-units-title" hidden>Gelesene Steuergeräte</h3>
     <div id="coding-units"></div>
@@ -217,26 +218,26 @@
 </dialog>
 
 <!-- Die Nummer bei jeder Änderung erhöhen, sonst zeigt das Handy die alte Version aus dem Zwischenspeicher. -->
-<script src="journal.js?v=12"></script>
-<script src="obd.js?v=12"></script>
-<script src="codes.js?v=12"></script>
-<script src="vwdata.js?v=12"></script>
-<script src="vwtargets.js?v=12"></script>
-<script src="guides.js?v=12"></script>
-<script src="vw.js?v=12"></script>
-<script src="vwsim.js?v=12"></script>
-<script src="turbo.js?v=12"></script>
-<script src="turboview.js?v=12"></script>
-<script src="coding.js?v=12"></script>
-<script src="codingdata.js?v=12"></script>
-<script src="codingfunctions.js?v=12"></script>
-<script src="codingview.js?v=12"></script>
-<script src="workshop.js?v=12"></script>
-<script src="service.js?v=12"></script>
-<script src="serviceview.js?v=12"></script>
-<script src="actuators.js?v=12"></script>
-<script src="actuatorview.js?v=12"></script>
-<script src="extras.js?v=12"></script>
-<script src="app.js?v=12"></script>
+<script src="journal.js?v=13"></script>
+<script src="obd.js?v=13"></script>
+<script src="codes.js?v=13"></script>
+<script src="vwdata.js?v=13"></script>
+<script src="vwtargets.js?v=13"></script>
+<script src="guides.js?v=13"></script>
+<script src="vw.js?v=13"></script>
+<script src="vwsim.js?v=13"></script>
+<script src="turbo.js?v=13"></script>
+<script src="turboview.js?v=13"></script>
+<script src="coding.js?v=13"></script>
+<script src="codingdata.js?v=13"></script>
+<script src="codingfunctions.js?v=13"></script>
+<script src="codingview.js?v=13"></script>
+<script src="workshop.js?v=13"></script>
+<script src="service.js?v=13"></script>
+<script src="serviceview.js?v=13"></script>
+<script src="actuators.js?v=13"></script>
+<script src="actuatorview.js?v=13"></script>
+<script src="extras.js?v=13"></script>
+<script src="app.js?v=13"></script>
 </body>
 </html>

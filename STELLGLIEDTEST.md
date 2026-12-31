@@ -1,12 +1,20 @@
 # Stellgliedtest am Golf 5 1.9 TDI
 
-Stand 30.12.2026. Auto: Golf 5 (1K), 1.9 TDI BXF, Pumpe-Düse, Motorsteuergerät EDC16U34, Modelljahr 2007, Schaltgetriebe, Anhängerkupplung ab Werk.
+Stand 31.12.2026. Auto: Golf 5 (1K), 1.9 TDI BXF, Pumpe-Düse, Motorsteuergerät EDC16U34, Modelljahr 2007, Schaltgetriebe, Anhängerkupplung ab Werk.
 
-**Alles hier stammt aus Quellen im Netz. Am Auto ist nichts davon geprüft.** Am echten Auto ist der Test gesperrt (`WORK_ENABLED` in `workshop.js`), er läuft bisher nur in der Demo.
+**Alles hier stammt aus Quellen im Netz. Am Auto ist nichts davon geprüft.**
+
+**Am echten Auto ist seit Version 13 nur der Test am Tacho freigegeben.** Dort bewegt sich nur etwas hinter Glas. Voraussetzung war, dass das Löschen von Fehlercodes am Auto geklappt hat, das war am 31.12.2026. Am Auto ausprobiert ist der Test noch nicht. Alle anderen Bereiche bleiben dort gesperrt (`WORK_ENABLED` in `workshop.js`) und laufen nur in der Demo.
+
+Was `RELEASED.test` in `workshop.js` am Auto erlaubt:
+
+- nur das Kombiinstrument, Nummer 17, und nur unter der Busadresse 07, die das Gateway in diesem Golf genannt hat
+- nur die vier Befehle Start, Stand, Weiter und Ende (`31 B8`, `31 BA`, `31 B9` und `32 B8`, jeweils mit `01 02`)
+- nur mit mindestens 11,5 V und bei ausgeschaltetem Motor, das prüft die App vor jedem Start
 
 ## Was drin ist
 
-- Neun Bereiche: Motor 01, Klima 08, Bordnetz 09, Tacho 17, Komfort 46, Türen 42 und 52, Anhänger 69, Einparkhilfe 76. Starten lässt sich nur, was das Auto wirklich meldet.
+- Neun Bereiche: Motor 01, Klima 08, Bordnetz 09, Tacho 17, Komfort 46, Türen 42 und 52, Anhänger 69, Einparkhilfe 76. Starten lässt sich nur, was das Auto wirklich meldet, am echten Auto vorerst nur der Tacho.
 - Am 31.12.2026 entfernt: Radio 56 (Nachrüstradio, antwortet nicht), Temperaturklappe V68 (nur bei Climatic, dieses Auto hat laut Auslesen eine Climatronic), Spiegel anklappen (braucht laut Ross-Tech ein Türsteuergerät ab Modelljahr 2008).
 - Je Bereich die Bauteile, die drankommen können: woran du merkst, dass es geht, Vorsicht, Voraussetzung, Belegstand, Quellen. Das geht auch ohne Auto.
 - Vor dem Start eine Seite mit Warnungen. Bei Komfort und Türen muss zusätzlich ein Haken gesetzt werden.
@@ -43,12 +51,12 @@ Die Quellen zu jedem einzelnen Bauteil stehen in `actuators.js` und in der App.
 
 ## Am Auto zuerst prüfen
 
-1. Die Steuergeräte auslesen (ohne Bremsen und Airbag), mehrmals mit gleichem Ergebnis. Erst danach darf `WORK_ENABLED` umgestellt werden.
-2. Mit dem **Tacho** anfangen. Dort bewegt sich nur etwas hinter Glas.
+1. Erledigt am 31.12.2026: Steuergeräte ausgelesen (ohne Bremsen und Airbag), einmal Fehlercodes gelöscht.
+2. Mit dem **Tacho** anfangen, nur er ist freigegeben. Zündung an, Motor aus.
 3. Prüfen, ob „Stopp“ den Test wirklich beendet. Danach das Gleiche mit gesperrtem iPhone.
 4. Schauen, ob das Bauteil schon beim ersten Anzeigen arbeitet oder erst nach „Weiter“. Die Zahl hinter „Weiter getippt“ im Ergebnis zeigt es.
 5. Das Ergebnis kopieren. Es schließt die Lücke bei Nummern und Reihenfolge.
-6. Danach Klima, dann Motor bei geschlossener Kraftstoffanlage. Bordnetz mit nasser Scheibe.
+6. Erst nach einer weiteren Freigabe: Klima, dann Motor bei geschlossener Kraftstoffanlage. Bordnetz mit nasser Scheibe.
 7. Türen und Komfort zuletzt, zu zweit und mit dem Schlüssel in der Hand.
 8. Nach jedem Test den Fehlerspeicher lesen. Lehnt ein zweiter Durchlauf ab: Zündung etwa 20 Sekunden aus.
 

@@ -1,7 +1,8 @@
 // Simulierter Golf 5 (Schaltwagen) hinter einem ELM327-Adapter. Nur zum Testen und für die Demo.
 //
 // Grundlage sind die öffentliche TP-2.0-Beschreibung (jazdw.net/tp20) und ein dokumentierter
-// Fahrzeugtest eines anderen Projekts. Alle Teilenummern, Adressen und Fehler sind erfunden.
+// Fahrzeugtest eines anderen Projekts. Codierungen und Fehler sind erfunden, die Teilenummern auch, außer bei Bordnetz,
+// Gateway, Komfort und Türen.
 //
 // Der Datenbus läuft als Ereignisliste mit eigener Uhr. Mit { virtual: true } wartet der Simulator
 // nicht wirklich, die Zeitfenster auf dem Bus stimmen aber trotzdem.
@@ -28,15 +29,16 @@
   // session: verlangt erst 10 89. late: antwortet hinter dem Gateway verzögert.
   // topbit: setzt das oberste Bit der Länge. noIdent: lehnt 1A mit "nicht unterstützt" ab.
   // coding: Codierung in Bytes, long: sie wird mit 1A 9A gelesen, hidden: das Steuergerät lehnt 1A 9A ab.
-  // Die Werte sind erfunden. Bordnetz, Komfort und Türen tragen echte Teilenummern, damit der Bereich „Codieren“ in der Demo etwas erkennt.
+  // Die Werte sind erfunden. Bordnetz, Gateway, Komfort und Türen tragen echte Teilenummern, damit „Codieren“ und die Korrekturen in der Demo etwas erkennen.
+  // wrong: angemeldet, aber nicht verbaut. Solange dieses Bit der Codierung gesetzt ist, ist der Fehlercode vorhanden.
   const MODULES = [
     { number: 0x01, addr: 0x01, part: '1K0DEMO906AA', text: 'DEMO MOTOR 1,9l TDI', dtcs: [[0x0299, 0x20], [0x0401, 0x60]], blocks: true },
     { number: 0x03, addr: 0x03, part: '1K0DEMO907AB', text: 'DEMO BREMSEN ABS', dtcs: [] },
     { number: 0x08, addr: 0x08, part: '1K0DEMO907AC', text: 'DEMO KLIMAANLAGE', dtcs: [[787, 0x62], [792, 0x24]], late: true, topbit: true, long: true, hidden: true },
-    { number: 0x09, addr: 0x20, part: '3C0937049AE', text: 'DEMO ZENTRALELEKTRIK', dtcs: [[978, 0x6a], [985, 0x24]], session: true, late: true, long: true, coding: '85800A2300150000470A00000000000000285D075C0000' },
+    { number: 0x09, addr: 0x20, part: '3C0937049E', text: 'DEMO ZENTRALELEKTRIK', dtcs: [[924, 0x69], [985, 0x24]], session: true, late: true, long: true, coding: '85820A2300041500001400001400000000097F075C', wrong: { byte: 1, bit: 1, code: 924, status: 0x69 } },
     { number: 0x15, addr: 0x05, part: '1K0DEMO909AE', text: 'DEMO AIRBAG', dtcs: [[588, 0x24]], session: true },
     { number: 0x17, addr: 0x07, part: '1K0DEMO920AF', text: 'DEMO KOMBIINSTRUMENT', dtcs: [[1314, 0x24]], session: true, coding: '000B0C' },
-    { number: 0x19, addr: 0x1f, part: '1K0DEMO907AG', text: 'DEMO GATEWAY', dtcs: [[1305, 0x24]], gateway: true, long: true, coding: '3F0040060001' },
+    { number: 0x19, addr: 0x1f, part: '1K0907530K', text: 'DEMO GATEWAY', dtcs: [[1305, 0x64]], gateway: true, long: true, coding: '3D0F034007000000', wrong: { byte: 3, bit: 6, code: 1305, status: 0x64 } },
     { number: 0x42, addr: 0x22, part: '1K0959701AC', text: 'DEMO TUER FAHRER', dtcs: [[928, 0x60]], late: true, coding: '0000B4' },
     { number: 0x44, addr: 0x09, part: '1K0DEMO909AJ', text: 'DEMO LENKHILFE', dtcs: [[778, 0x25]] },
     { number: 0x46, addr: 0x21, part: '1K0959433AK', text: 'DEMO KOMFORTSYSTEM', dtcs: [], session: true, late: true, long: true, coding: '100008002400840C004F01001000' },
@@ -276,7 +278,7 @@
     _answer(q) {
       const [sid, p] = q;
       const refuse = (code) => [0x7f, sid, code];
-      if (sid === 0x3b && this.sim.opt.writable) return this._write(q) || refuse(0x31);
+      if (sid === 0x3b && p === 0x9a && this.sim.opt.writable) return this._write(q) || refuse(0x31);
       if (this.sim.opt.workshop && [0x14, 0x31, 0x32].includes(sid)) {
         const answer = this.ch.session ? this._work(q) : 0x80;
         return typeof answer === 'number' ? refuse(answer) : answer;
@@ -315,7 +317,16 @@
       if (this.noIdent || this.hidden || !this.ch.session || hexes([0x3b, 0x9a, ...this._codingRecord(coding)]) !== hexes(q)) return null;
       this.sim.written.push({ module: this.number, coding: hexes(coding) });
       this.coding = coding;
+      if (this.wrong) this._recheck(this.wrong);
       return [0x7b, 0x9a];
+    }
+
+    // Nach dem Codieren: Abgemeldet wird der Code sporadisch und lässt sich löschen, angemeldet ist er sofort wieder vorhanden.
+    _recheck({ byte, bit, code, status }) {
+      const on = (this.coding[byte] >> bit) & 1;
+      const others = this.dtcs.filter(([c]) => c !== code);
+      if (on) this.dtcs = [[code, status], ...others];
+      else if (others.length < this.dtcs.length) this.dtcs = [[code, (status & 0x9f) | 0x20], ...others];
     }
 
     // Dienste 14, 31 und 32. Liefert die Antwort oder den Ablehnungsgrund als Zahl.
@@ -424,7 +435,8 @@
         pad: true,          // false: Adapter füllt ohne ATV1 nicht auf 8 Byte auf, solange ATCAF0 gilt
         vw: true,           // false: auf dem CAN-Bus antwortet niemand
         ignition: true,
-        drop: 0,            // Wahrscheinlichkeit, dass ein Frame verloren geht
+        volts: 12.4,        // Spannung am Adapter bei Zündung an, bei Zündung aus sind es immer 12.1
+        drop: 0,           // Wahrscheinlichkeit, dass ein Frame verloren geht
         seed: 1,            // damit Verluste wiederholbar sind
         pending: [0x15, 0x46], // diese Module melden sich erst mit "Antwort folgt"
         gatewayList: true,  // false: Verzeichnis wird verweigert, es muss gesucht werden
@@ -433,7 +445,7 @@
         workshop: false,    // true: Stellgliedtest, Grundeinstellung, Anpassung und Löschen gehen. Für Demo und Tests
         testSteps: 2,       // Schritte je Bauteil im Stellgliedtest, die Quellen widersprechen sich
         testOnce: false,    // true: nach einem Durchlauf erst wieder nach Zündung aus und an
-        writable: false,    // true: Codierungen lassen sich mit 3B 9A ändern. Nur für Tests, die Demo bleibt gesperrt
+        writable: false,    // true: Codierungen lassen sich mit 3B 9A ändern. Für Tests und die Demo
         running: true,      // false: Zündung an, Motor aus
         idle: false,        // true: Motor bleibt im Leerlauf
         many: false,        // true: 40 Fehler in der Zentralelektrik, für lange Antworten
@@ -748,7 +760,7 @@
       if (c === 'D') { const e = this.echo; this._reset(); this.echo = e; return ok; }
       if (c === 'I') return [version, 3];
       if (c === '@1') return ['OBDII to RS232 Interpreter', 3];
-      if (c === 'RV') return [this.opt.ignition ? '12.4V' : '12.1V', 5];
+      if (c === 'RV') return [(this.opt.ignition ? this.opt.volts : 12.1).toFixed(1) + 'V', 5];
       if ((m = /^([ELSHDR])([01])$/.exec(c))) {
         this[{ E: 'echo', L: 'linefeed', S: 'spaces', H: 'headers', D: 'dlc', R: 'responses' }[m[1]]] = m[2] === '1';
         return ok;

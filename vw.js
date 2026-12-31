@@ -163,6 +163,12 @@
     // ---------- Rohe CAN-Nachrichten ----------
 
     async _command(cmd, timeout) {
+      // Nach langem Stillstand mittendrin, etwa mit gesperrtem iPhone, hat der Adapter Kopf und Protokoll vergessen.
+      // Eine Nachricht ans Auto ginge dann an die falsche Stelle. Erst _refresh() stellt ihn neu ein.
+      if (this.elm.napping()) {
+        this.channel = null;
+        throw new ChannelError('Die Pause war zu lang, die Verbindung zum Steuergerät ist abgelaufen.');
+      }
       try {
         return (await this.elm.send(cmd, timeout)).toUpperCase();
       } catch (e) {

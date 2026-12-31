@@ -11,7 +11,7 @@
   const GEARBOX = 0x02;
   const AIRBAG = 0x15;
   const RADIO = 0x56;
-  const VERSION = 12;
+  const VERSION = 13;
 
   let elm = null;
   let connecting = null; // Adapter, mit dem gerade erst das Auto gesucht wird
@@ -1149,7 +1149,7 @@
   $('nobt').hidden = !!navigator.bluetooth;
   $('connect').disabled = !navigator.bluetooth;
   $('connect').onclick = () => connect((chosen) => connectBle(setState, { chosen }), false);
-  $('demo').onclick = () => connect(async () => (mode === 'vw' ? new window.GolfSim({ stn: true, workshop: extras.areas.length > 0 }) : new DemoTransport()), true);
+  $('demo').onclick = () => connect(async () => (mode === 'vw' ? new window.GolfSim({ stn: true, workshop: extras.areas.length > 0, writable: extras.areas.length > 0, volts: 12.8 }) : new DemoTransport()), true);
   $('disconnect').onclick = disconnect;
   $('engine-only').onclick = engineOnly;
   $('open-extras').onclick = () => show('extras');

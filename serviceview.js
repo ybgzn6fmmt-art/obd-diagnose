@@ -365,7 +365,7 @@
       const top = el('dl');
       if (f.needs.length) top.append(item('Vorher', ...f.needs.map((t) => el('p', t))));
       const action = el('div', null, 'action');
-      if (f.changes && locked(f)) action.append(box('div', 'locked', el('b', 'Am Auto noch gesperrt', 'warn'), el('p', 'Zuerst muss das Löschen von Fehlercodes an deinem Auto sauber geklappt haben. In der Demo kannst du es ausprobieren.')));
+      if (f.changes && locked(f)) action.append(box('div', 'locked', el('b', 'Am Auto noch gesperrt', 'warn'), el('p', 'Das kommt erst dran, wenn die zwei Korrekturen unter „Codieren“ und der Stellgliedtest am Tacho an deinem Auto geklappt haben. In der Demo kannst du es schon ausprobieren.')));
       else if (BODIES[f.id]) {
         const content = BODIES[f.id](f, s);
         if (f.changes && alarm) for (const b of content) if (b.localName === 'button') b.disabled = true;

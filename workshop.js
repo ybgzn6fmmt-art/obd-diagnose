@@ -4,7 +4,7 @@
 (function (root) {
   'use strict';
 
-  const { openSession, engineSpeed, sendConfirmed, parseIdent } = root.CODING;
+  const { openSession, engineSpeed, sendConfirmed, parseIdent, isRefusal } = root.CODING;
 
   // Bleibt false, bis das Auslesen am echten Auto sauber geklappt hat und der Nutzer es freigibt.
   // Absichtlich kein Schalter in der Oberfläche.
@@ -16,6 +16,9 @@
   // units: Nummer und Busadresse, wie das Gateway im Golf sie am 31.12.2026 genannt hat. Nur wenn beides passt, geht etwas hinaus.
   const RELEASED = {
     clear: { units: { 0x08: 0x2c, 0x09: 0x20, 0x17: 0x07, 0x19: 0x1f, 0x42: 0x22, 0x46: 0x21, 0x52: 0x23, 0x69: 0x43, 0x76: 0x2d }, shape: /^14FF00$/ },
+    // test: nur der Tacho, dort bewegt sich nur etwas hinter Glas. Vereinbart war das für die Zeit, wenn Löschen am Auto
+    // geklappt hat, das war am 31.12.2026.
+    test: { units: { 0x17: 0x07 }, shape: /^(31B[89A]|32B8)0102$/ },
   };
 
   // Bremsen, Airbag, Wegfahrsperre und Lenkung kommen in keiner Liste vor, auch nicht zum Löschen.
@@ -53,7 +56,6 @@
   const setLeftover = (on) => store((s) => (on ? s.setItem(MARK, '1') : s.removeItem(MARK)));
 
   const hex = (bytes) => bytes.map((b) => b.toString(16).toUpperCase().padStart(2, '0')).join('');
-  const isRefusal = (e) => typeof e.code === 'number';
 
   // state: 'nothing' nichts verändert, 'unknown' unklar. clean false: Es kann noch etwas laufen.
   class WorkError extends Error {
@@ -120,12 +122,14 @@
       const result = this._guarded(what, module, offered, work);
       // Löschen läuft nicht weiter, und in der Demo gibt es nach dem Neuladen kein Auto mehr.
       const watch = what !== 'clear' && this.permits(what, module) && !this._simulated;
+      // Lief beim vorigen Mal vielleicht noch etwas weiter, räumt nur ein wirklich beendeter Vorgang den Merker weg.
+      const before = watch && leftover();
       if (watch) setLeftover(true);
-      const end = (clean) => {
-        if (watch && clean !== false) setLeftover(false);
+      const end = (clean, finished) => {
+        if (watch && clean !== false && (!before || finished)) setLeftover(false);
         if (bus.working === mine) bus.working = null;
       };
-      const mine = bus.working = result.then((r) => end(r.clean), (e) => end(e.clean));
+      const mine = bus.working = result.then((r) => end(r.clean, this.sent), (e) => end(e.clean, false));
       return result;
     }
 
@@ -176,7 +180,7 @@
         try {
           return await sendConfirmed(this.bus, payload);
         } catch (e) {
-          if (e.code !== 0x21 || i === 5) throw e;
+          if (!isRefusal(e) || e.code !== 0x21 || i === 5) throw e;
           await this.bus.clock.sleep(200);
         }
       }

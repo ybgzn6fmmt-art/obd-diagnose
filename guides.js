@@ -55,9 +55,10 @@
       causes: ['Im Bordnetz ist eine Scheinwerferreinigung angemeldet, dein Golf hat aber keine.', 'Relais J39 fehlt, sitzt locker oder ist defekt', 'Kabel zum Relais beschädigt'],
       steps: [
         'Sieh vorn an der Stoßstange nach: Sitzen unter den Scheinwerfern Düsen oder kleine Klappen?',
-        'Keine Düsen: Dann ist vermutlich nur die Einstellung falsch, und du musst nichts reparieren. Sie steht im Bordnetz in Byte 1, Bit 1, gezählt ab Byte 0. Ändern kann das eine Werkstatt, die App kann es noch nicht.',
+        'Keine Düsen: Dann ist vermutlich nur die Einstellung falsch, und du musst nichts reparieren. Öffne „Extras“, „Codieren“. Bietet dir die App dort unter „Korrekturen“ den Punkt „Scheinwerferreinigung abmelden“ an, tippe darauf. Am Auto ist das noch nicht getestet. Mach dann mit dem letzten Schritt weiter.',
         'Mit Düsen: Fülle das Wischwasser auf und schalte das Abblendlicht ein. Zieh den Hebel fünf Mal für je zwei Sekunden. Vorn spritzt es nur bei jedem fünften Mal.',
-        'Spritzt nichts, schalte die Zündung aus und prüfe Sicherung 36 mit 20 Ampere. Das Relais J39 sitzt links unter dem Armaturenbrett, Aufdruck 53. Daneben kann ein gleiches Relais für etwas anderes sitzen, zieh deshalb nichts auf Verdacht.',
+        'Spritzt nichts, oder bleibt der Fehler auch nach dem Abmelden? Schalte die Zündung aus und prüfe Sicherung 36 mit 20 Ampere. Das Relais J39 sitzt links unter dem Armaturenbrett, Aufdruck 53. Daneben kann ein gleiches Relais für etwas anderes sitzen, zieh deshalb nichts auf Verdacht.',
+        RETRY,
       ],
       care: 'Hat dein Golf Xenon, ist die Scheinwerferreinigung Pflicht. Lass sie dann reparieren und nicht abmelden.',
       sources: [source('vagcode.info, Bordnetz 3C0 937 049 E', 'https://vagcode.info/en/components/7756fed0e8d08ce7ea9b8c9e3d94ad63.html'), LIST,
@@ -70,10 +71,13 @@
       steps: [
         'Prüfe, ob das Radio normal läuft und mit der Zündung ausgeht. Wenn ja, musst du nichts reparieren.',
         'Wenn nicht, sieh hinter dem Radio nach, ob der Canbus-Adapter fest steckt.',
-        'Der Eintrag kann nach dem Löschen wiederkommen, solange das Radio im Gateway angemeldet ist. In einem Forum wird geraten, es dort abzumelden. Für deinen Golf ist das nicht geprüft.',
+        'Mit einem Nachrüstradio kommt der Eintrag vermutlich wieder, solange das alte Radio noch angemeldet ist. Öffne „Extras“, „Codieren“. Bietet dir die App dort unter „Korrekturen“ den Punkt „Altes Radio abmelden“ an, kannst du darauf tippen. In einem Forum wird dazu geraten, an deinem Golf ist es noch nicht getestet. Danach kann es sein, dass das Radio nicht mehr angeht.',
+        RETRY,
+        'Prüfe nach dem Abmelden, ob Radio und Lenkradtasten noch gehen. Wenn nicht, tippe an derselben Stelle auf „Wieder anmelden“.',
       ],
       care: 'Ist die Batterie öfter leer, lass den Ruhestrom messen. Ein Radio, das nicht ganz ausgeht, kann der Grund sein.',
-      sources: [source('VW R Owners Club, 01305 durch eine Zusatzanzeige', 'https://www.vwroc.com/forums/topic/11752-01305-databus-for-infotainment/'), source('OBDeleven-Forum, Nachrüstradio', 'https://forum.obdeleven.com/thread/11218/after-market-radio-installation')],
+      sources: [source('VW R Owners Club, 01305 durch eine Zusatzanzeige', 'https://www.vwroc.com/forums/topic/11752-01305-databus-for-infotainment/'), source('OBDeleven-Forum, Nachrüstradio', 'https://forum.obdeleven.com/thread/11218/after-market-radio-installation'),
+        source('Ross-Tech, Gateway im Golf 5', RT + 'VW_Golf_(1K)_CAN-Gateway')],
     },
     16347: {
       means: 'Das Steuergerät meldet einen Fehler in seinem eigenen Speicher.',

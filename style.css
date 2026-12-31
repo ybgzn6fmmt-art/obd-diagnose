@@ -224,6 +224,17 @@ select:disabled { opacity: .6; }
 .fn dd { font-weight: 400; }
 .fn dd p { margin: 0; }
 .fn a { color: var(--accent); display: inline-block; padding: 5px 0; }
+.fn-state.bad { color: var(--bad); }
+#view-coding .wide { display: block; width: 100%; margin-top: 10px; overflow-wrap: anywhere; }
+#coding-fixes > h3 { margin: 26px 0 4px; }
+#coding-fixes > p { margin: 0 0 10px; }
+#coding-fixes .action { padding: 0 14px 12px; }
+#coding-fixes .action p { margin: 8px 0 0; }
+#coding-fixes .fn dd p + p { margin-top: 4px; }
+#coding-fixes .done { font-weight: 600; }
+#view-coding #coding-run { margin-bottom: 10px; border: 2px solid var(--accent); }
+#view-coding #coding-run p { margin-top: 4px; }
+#view-coding #coding-run .step { font-size: 19px; font-weight: 600; line-height: 1.3; }
 .coding-text { font: 15px/1.4 ui-monospace, Consolas, monospace; }
 #coding-never { margin: 0; padding-left: 1.2em; }
 

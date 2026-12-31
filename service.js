@@ -1,6 +1,6 @@
 // Der Bereich „Service“: Texte, Messung der Injektoren und ihre Bewertung.
 // Hier wird nur gelesen. Alles, was etwas verändert, läuft in serviceview.js über WorkBus aus workshop.js.
-// Alles stammt aus Quellen im Netz, am Auto ist nichts geprüft. Belege und Lücken: SERVICE.md.
+// Alles stammt aus Quellen im Netz, am Auto geprüft ist nur das Löschen, und das erst einmal. Belege und Lücken: SERVICE.md.
 (function (root) {
   'use strict';
 

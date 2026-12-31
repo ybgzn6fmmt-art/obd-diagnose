@@ -1,10 +1,10 @@
-// Codierung der Komfort-Steuergeräte lesen, sichern und, vorerst nur im Simulator, ändern.
+// Codierung der Komfort-Steuergeräte lesen, sichern und ändern. Ändern geht nur im Simulator, am Auto nur das aus RELEASED.
 // Was belegt ist und was nicht, steht mit allen Quellen in CODIEREN.md.
 (function (root) {
   'use strict';
 
-  // Bleibt false, bis das Auslesen am echten Auto sauber geklappt hat und der Ablauf
-  // aus CODIEREN.md, „Erster Test am Auto“, durchgegangen ist. Absichtlich kein Schalter in der Oberfläche.
+  // Bleibt false, bis die Korrekturen aus RELEASED am echten Auto sauber geklappt haben und der Nutzer mehr freigibt.
+  // Absichtlich kein Schalter in der Oberfläche.
   const WRITE_ENABLED = false;
 
   // Nur diese Steuergeräte werden hier überhaupt angesprochen, auch zum Lesen.
@@ -26,9 +26,21 @@
     { id: 'coming-home', byte: 0, bit: 7 },
   ].map((bit) => ({ number: 0x09, kind: 'long', ...unit, ...bit })));
 
+  // Einzeln freigegeben, auch solange WRITE_ENABLED false ist: je Eintrag genau ein Bit in genau diesem Steuergerät.
+  // Vom Nutzer am 31.12.2026 verlangt. In seiner gelesenen Codierung ist beides angemeldet. Sein Golf hat kein Xenon,
+  // und das Radio ist nachgerüstet. Abmelden passt nur ohne Scheinwerferreinigung, bei ihm ist vermutlich nur die Düse defekt. Busadressen wie vom Gateway in diesem Golf genannt.
+  // never: Ist eines dieser Bits gesetzt, wird nicht abgemeldet. Beide stehen für Xenon, dann ist die Reinigung Pflicht.
+  const RELEASED = [
+    { id: 'scheinwerferreinigung', number: 0x09, address: 0x20, kind: 'long', length: 21, part: /^3C0937049E$/, byte: 1, bit: 1, never: [{ byte: 0, bit: 1 }, { byte: 3, bit: 4 }], source: POWER_UNITS[0].source },
+    { id: 'radio', number: 0x19, address: 0x1f, kind: 'long', length: 8, part: /^1K0907530K$/, byte: 3, bit: 6, never: [], source: 'https://wiki.ross-tech.com/wiki/index.php/VW_Golf_(1K)_CAN-Gateway' },
+  ];
+
   const MIN_VOLTS = 12.5; // Grenze, die VW für das Beschreiben von Steuergeräten nennt. Meist braucht es dafür ein Ladegerät.
   const RESTART = 3000; // ms, manche Steuergeräte starten nach dem Codieren neu
   const RESENDS = 3;
+  // ms, so lange hört der OBDLink höchstens auf die Bestätigung eines Teils. Mit eigener Hörzeit geht der Teil als STPX
+  // hinaus. In dieser Form ist die Zahl der Antworten ein eigenes Feld und nicht eine Ziffer hinter acht vollen Bytes.
+  const PART_WAIT = 800;
 
   const hex = (bytes) => bytes.map((b) => b.toString(16).toUpperCase().padStart(2, '0')).join('');
   const bytesOf = (s) => (s.match(/../g) || []).map((b) => parseInt(b, 16));
@@ -135,7 +147,21 @@
 
   // ---------- Erlaubnisse ----------
 
-  const matches = (r, c) => r.number === c.number && r.kind === c.kind && r.length === c.bytes.length && r.part.test(c.part.replace(/\s/g, ''));
+  const matches = (r, c) => r.number === c.number && r.kind === c.kind && r.length === c.bytes.length && r.part.test(c.part.replace(/\s/g, ''))
+    && (r.address === undefined || r.address === c.address);
+  const isSet = (bytes, { byte, bit }) => ((bytes[byte] >> bit) & 1) === 1;
+
+  // Würde etwas abgemeldet, das wegen Xenon bleiben muss?
+  const forbidden = (now, bytes) => RELEASED.some((r) => matches(r, now) && isSet(now.bytes, r) && !isSet(bytes, r) && r.never.some((b) => isSet(now.bytes, b)));
+
+  // Für die Anzeige einer Korrektur aus RELEASED. reading: Ergebnis von CodingBus.read()
+  // null: nicht gelesen. fits: passt zu genau diesem Steuergerät. on: ist angemeldet. blocked: darf nicht abgemeldet werden
+  function fixState(id, reading) {
+    if (!reading || reading.kind === 'none') return null;
+    const rule = RELEASED.find((r) => r.id === id);
+    if (!rule || !matches(rule, reading)) return { fits: false, on: null, blocked: false };
+    return { fits: true, on: isSet(reading.bytes, rule), blocked: rule.never.some((b) => isSet(reading.bytes, b)) };
+  }
 
   // Darf aus der gelesenen Codierung diese neue werden? Nur Bits aus der Erlaubnisliste dürfen sich unterscheiden.
   function changeAllowed(now, bytes, list = WRITE_LIST) {
@@ -155,13 +181,42 @@
     }
   }
 
-  // Fehler aus vw.js: Ablehnungen tragen code, Störungen auf dem Kanal tragen kind.
-  const isRefusal = (e) => typeof e.code === 'number';
+  // Am echten Auto begonnen und noch nicht sauber nachgelesen: je Steuergerät der Stand vor dem Schreiben. Steht nur
+  // etwas anderes drin als gewollt, darf genau dieser Stand zurück. Dauerhaft gespeichert, falls das iPhone die Seite
+  // mittendrin schließt. Nie aus der Demo.
+  const OPEN_KEY = 'obd-codierung-offen';
+  function unfinished() {
+    try { return JSON.parse(root.localStorage.getItem(OPEN_KEY)) || []; } catch (e) { return []; }
+  }
+  function setUnfinished(list) {
+    try {
+      if (list.length) root.localStorage.setItem(OPEN_KEY, JSON.stringify(list));
+      else root.localStorage.removeItem(OPEN_KEY);
+    } catch (e) { /* begin() prüft selbst, ob es geklappt hat */ }
+  }
+  const rescueFor = (now) => unfinished().find((k) => ['number', 'address', 'part', 'software', 'component', 'kind'].every((x) => k[x] === now[x]));
+  const isRescue = (now, bytes) => { const kept = rescueFor(now); return !!kept && same(kept.bytes, bytes); };
+  function begin(now) {
+    if (rescueFor(now)) return true;
+    const { number, address, part, software, component, kind, bytes, text: code, workshop } = now;
+    setUnfinished([...unfinished().filter((k) => k.number !== number), { number, address, part, software, component, kind, bytes, text: code, workshop }]);
+    return !!rescueFor(now);
+  }
+  // Neu gelesen: Höchstens das eine freigegebene Bit ist anders als davor. Dann ist nichts mehr offen.
+  function settle(now) {
+    const kept = now.kind !== 'none' && rescueFor(now);
+    if (kept && changeAllowed({ ...now, bytes: kept.bytes }, now.bytes, RELEASED)) setUnfinished(unfinished().filter((k) => k.number !== now.number));
+  }
+
+  // Fehler aus vw.js: Ablehnungen tragen code, Störungen auf dem Kanal tragen kind. Auch Bluetooth-Fehler des Browsers
+  // haben eine Zahl in code, sind aber keine Antwort des Steuergeräts.
+  const isRefusal = (e) => typeof e.code === 'number' && !(e instanceof root.DOMException);
   const isChannel = (e) => typeof e.kind === 'string';
 
   // ---------- Bausteine, die auch workshop.js benutzt. Die Sperren sitzen bei den Aufrufern. ----------
 
   async function openSession(bus, address) {
+    await bus._refresh(); // nach langem Stillstand hat der Adapter seine Einstellungen verloren
     await bus._open(address);
     if (bus.channel.session) return;
     try {
@@ -212,7 +267,7 @@
     const c = bus.channel;
     let waits = 0;
     for (let i = 0; i < RESENDS; i++) {
-      const frames = await (last ? bus._say(frame, c.single ? 2 : 0) : bus._raw(c.tx, frame, 1));
+      const frames = await (last ? bus._say(frame, c.single ? 2 : 0) : bus._raw(c.tx, frame, 1, PART_WAIT));
       if (frames.some((f) => f.data[0] === 0xa8)) {
         bus.channel = null;
         break;
@@ -233,14 +288,17 @@
 
   class CodingBus {
     // bus: verbundener VW.VwBus. store und rules sind nur für Tests austauschbar.
-    constructor(bus, { store = STORE, rules = WRITE_LIST } = {}) {
+    constructor(bus, { store = STORE, rules = [...WRITE_LIST, ...RELEASED] } = {}) {
       this.bus = bus;
       this.store = store;
       this.rules = rules;
+      this.ticket = null; // die eine Nachricht, die gerade trotz Sperre hinausdarf
     }
 
-    // Der Simulator ist der einzige Empfänger, für den der Schreibweg offen ist, solange WRITE_ENABLED false ist.
+    // Solange WRITE_ENABLED false ist, ist der Schreibweg nur für den Simulator ganz offen, am Auto dazu das aus RELEASED.
     get writable() { return WRITE_ENABLED || (!!root.GolfSim && this.bus.elm.transport instanceof root.GolfSim); }
+
+    permits({ number, address }) { return this.writable || RELEASED.some((r) => r.number === number && r.address === address); }
 
     // ---------- Lesen ----------
 
@@ -248,7 +306,9 @@
     read(module) {
       return this.bus._exclusive(async () => {
         try {
-          return await this._read(module);
+          const now = await this._read(module);
+          if (!this.writable) settle(now);
+          return now;
         } finally {
           await this.bus._close();
         }
@@ -257,14 +317,20 @@
 
     async _read(module) {
       const { bus } = this;
-      const none = (error, more = {}) => ({ ...EMPTY, ...more, number: module.number, kind: 'none', error });
+      const { number, address } = module;
+      const none = (error, more = {}) => ({ ...EMPTY, ...more, number, address, kind: 'none', error });
       if (bus.engineOnly) return none('Dafür braucht es einen Adapter, der alle Steuergeräte erreicht.');
       if (!READABLE.includes(module.number)) return none('Dieses Steuergerät gehört nicht zum Codieren.');
       let ident;
+      const ask = async (id) => {
+        const answer = await bus._read(module.address, [0x1a, id]);
+        if (answer[0] !== id) throw Object.assign(new Error('Das Steuergerät hat etwas anderes geantwortet als gefragt.'), { kind: 'other' });
+        return answer.slice(1);
+      };
       try {
-        ident = (await bus._read(module.address, [0x1a, 0x9b])).slice(1);
-        const long = ident[16] === LONG ? (await bus._read(module.address, [0x1a, 0x9a])).slice(1) : null;
-        return { ...parseCoding(ident, long), number: module.number };
+        ident = await ask(0x9b);
+        const long = ident[16] === LONG ? await ask(0x9a) : null;
+        return { ...parseCoding(ident, long), number, address };
       } catch (e) {
         if (bus.elm.closed || !(isRefusal(e) || isChannel(e))) throw e;
         if (!ident) return none(e.message);
@@ -273,20 +339,64 @@
       }
     }
 
-    // ---------- Ändern, gesperrt ----------
+    // ---------- Ändern, am Auto nur das aus RELEASED ----------
 
     // changes: { Kennung aus der Erlaubnisliste: true oder false }
-    change(module, changes) {
-      return this._guarded(module, (now) => {
-        const bytes = now.bytes.slice();
-        for (const [id, on] of Object.entries(changes)) {
-          const rule = this.rules.find((r) => r.id === id && matches(r, now));
-          if (!rule) throw new CodingError('Diese Funktion ist für dein Steuergerät nicht freigegeben.');
-          bytes[rule.byte] = !!on === !rule.inverted ? bytes[rule.byte] | (1 << rule.bit) : bytes[rule.byte] & ~(1 << rule.bit);
-        }
-        if (!changeAllowed(now, bytes, this.rules)) throw new CodingError('Die Änderung würde mehr verändern als erlaubt.');
-        return bytes;
+    change(module, changes) { return this._guarded(module, (now) => this._changed(now, changes)); }
+
+    // Neue Codierung mit diesen Änderungen. Wirft, wenn etwas davon nicht erlaubt ist.
+    _changed(now, changes) {
+      const bytes = now.bytes.slice();
+      for (const [id, on] of Object.entries(changes)) {
+        const rule = this.rules.find((r) => r.id === id && matches(r, now));
+        if (!rule) throw new CodingError('Diese Funktion ist für dein Steuergerät nicht freigegeben.');
+        bytes[rule.byte] = !!on === !rule.inverted ? bytes[rule.byte] | (1 << rule.bit) : bytes[rule.byte] & ~(1 << rule.bit);
+      }
+      if (!changeAllowed(now, bytes, this.rules)) throw new CodingError('Die Änderung würde mehr verändern als erlaubt.');
+      this._checkReleased(now, bytes);
+      return bytes;
+    }
+
+    // Letzte Prüfung vor dem Schreiben, egal woher die neue Codierung kommt.
+    _checkReleased(now, bytes) {
+      if (!this.writable && isRescue(now, bytes)) return;
+      if (forbidden(now, bytes)) throw new CodingError('Im Bordnetz ist Xenon angemeldet. Dann ist die Scheinwerferreinigung Pflicht, und die App meldet sie nicht ab.');
+      if (this.writable) return;
+      if (!RELEASED.some((r) => matches(r, now))) throw new CodingError('Für genau dieses Steuergerät ist am Auto nichts freigegeben.');
+      if (!changeAllowed(now, bytes, RELEASED)) throw new CodingError('Diese Einstellung ist am Auto noch gesperrt.');
+    }
+
+    // Eine Korrektur aus RELEASED für die Oberfläche. Zuerst wird die Codierung unverändert zurückgeschrieben. Lehnt das
+    // Steuergerät schon das ab, bleibt alles, wie es war. Erst danach ändert sich das eine Bit.
+    // onStep bekommt 'read', 'trial' und 'change'. stopped wird gefragt, bevor sich etwas ändert.
+    // Ergebnis: { changed, stopped, before, after, backup }
+    fix(module, id, on, { onStep = () => {}, stopped = () => false } = {}) {
+      const { bus } = this;
+      const work = async () => {
+        if (!RELEASED.some((r) => r.id === id)) throw new CodingError('Diese Korrektur gibt es nicht.');
+        if (!this.permits(module)) throw new CodingError('Das Schreiben ist abgeschaltet. Für dieses Steuergerät ist am Auto nichts freigegeben.');
+        onStep('read');
+        const now = await this.read(module);
+        if (now.kind === 'none') throw new CodingError(now.error);
+        const none = { changed: false, stopped: false, before: now, after: now, backup: null };
+        if (same(this._changed(now, { [id]: on }), now.bytes)) return none;
+        if (stopped()) return { ...none, stopped: true };
+        onStep('trial');
+        const { backup } = await this.probe(module);
+        if (stopped()) return { ...none, stopped: true, backup };
+        onStep('change');
+        return { stopped: false, ...await this._guarded(module, (car) => this._changed(car, { [id]: on }), { stopped }) };
+      };
+      if (bus.working) return Promise.reject(new CodingError('Es läuft gerade noch etwas anderes. Warte, bis es fertig ist.'));
+      bus.elm.unsettled(); // hier zählt jede Zeile im Protokoll
+      // Alles, was beim Schreiben schiefgeht, trägt state. Ohne state ist beim Lesen davor etwas passiert.
+      const result = Promise.resolve().then(work).catch((e) => {
+        throw e instanceof CodingError ? e : new CodingError(`${bus.elm.closed ? 'Die Verbindung zum Adapter ist abgebrochen.' : e.message} Es ist nichts geändert.`);
       });
+      // Solange etwas läuft, darf die Verbindung nicht getrennt werden, wie in workshop.js.
+      const end = () => { if (bus.working === mine) bus.working = null; };
+      const mine = bus.working = result.then(end, end);
+      return result;
     }
 
     // Schreibt eine Sicherung zurück. Sie muss von genau diesem Steuergerät stammen.
@@ -299,20 +409,22 @@
     }
 
     // Erster Test am Auto: schreibt die gelesene Codierung unverändert zurück. Geht etwas schief, bleibt alles, wie es war.
-    probe(module) { return this._guarded(module, (now) => now.bytes.slice(), true); }
+    probe(module) { return this._guarded(module, (now) => now.bytes.slice(), { always: true }); }
 
-    _guarded(module, plan, always = false) {
+    // always: auch schreiben, wenn sich nichts ändert. stopped wird unmittelbar vor dem Schreiben noch einmal gefragt.
+    _guarded(module, plan, options = {}) {
       return this.bus._exclusive(async () => {
-        if (!this.writable) throw new CodingError('Das Schreiben ist abgeschaltet. Zuerst muss das Auslesen am echten Auto sauber geklappt haben.');
+        if (!this.permits(module)) throw new CodingError('Das Schreiben ist abgeschaltet. Für dieses Steuergerät ist am Auto nichts freigegeben.');
         try {
-          return await this._write(module, plan, always);
+          return await this._write(module, plan, options);
         } finally {
+          this.ticket = null;
           if (!this.bus.elm.closed) await this.bus._close();
         }
       });
     }
 
-    async _write(module, plan, always) {
+    async _write(module, plan, { always = false, stopped = () => false }) {
       const { bus } = this;
       await this._checkCar();
       const now = await this._read(module);
@@ -320,18 +432,26 @@
       // Zweimal lesen: Auf einer falsch übertragenen Codierung darf keine Änderung aufbauen.
       await bus._close();
       const again = await this._read(module);
-      if (again.kind !== now.kind || !same(again.bytes, now.bytes) || again.part !== now.part) throw new CodingError('Zweimal gelesen, zwei verschiedene Ergebnisse. Es wurde nichts geschrieben.');
+      // Verglichen wird alles, was mit hinausgeht, nicht nur die Codierung selbst.
+      if (again.kind !== now.kind || again.part !== now.part || !['bytes', 'workshop', 'version', 'tail'].every((k) => same(again[k], now[k]))) throw new CodingError('Zweimal gelesen, zwei verschiedene Ergebnisse. Es ist nichts geändert.');
+      if (now.tail.length > 1) throw new CodingError('Hinter der Codierung steht etwas Unbekanntes. Es ist nichts geändert.');
       const bytes = plan(now);
+      this._checkReleased(now, bytes);
       // Laut Quelle hat das oberste Bit im kurzen Schreibbefehl eine andere Bedeutung (Anmeldung).
       if (now.kind === 'short' && bytes[0] & 0x80) throw new CodingError('Diese Codierung ist zu groß, um sie sicher zu schreiben.');
       const changed = !same(bytes, now.bytes);
       if (!changed && !always) return { changed, before: now, after: now, backup: null };
+      await this._checkVolts(); // seit der ersten Messung sind Sekunden vergangen
+      if (stopped()) return { changed: false, stopped: true, before: now, after: now, backup: null };
       const backup = this._save(now);
+      if (!this.writable && !begin(now)) throw new CodingError('Die Sicherung ließ sich nicht speichern. Es ist nichts geändert.');
 
       let problem = null;
       try {
         await openSession(bus, module.address);
-        const answer = await this._send(writeRequest(now, bytes));
+        const request = writeRequest(now, bytes);
+        this.ticket = hex(request);
+        const answer = await this._send(request);
         if (answer[0] !== 0x9a) problem = new Error('Das Steuergerät hat unerwartet geantwortet.');
       } catch (e) {
         if (bus.elm.closed) throw new CodingError('Die Verbindung ist beim Schreiben abgebrochen. Verbinde neu und lies die Codierung zuerst wieder aus.', 'unknown', { backup });
@@ -346,11 +466,11 @@
         try {
           after = await this._read(module);
         } catch (e) {
-          if (bus.elm.closed) break;
-          throw e;
+          if (bus.elm.closed) break; // sonst noch einmal versuchen
         }
       }
       if (!after || after.kind === 'none') throw new CodingError('Unklar, ob die Codierung gespeichert ist: Das Steuergerät ließ sich danach nicht lesen.', 'unknown', { backup });
+      if (!this.writable) settle(after);
       if (same(after.bytes, bytes) && (changed || !problem)) return { changed, before: now, after, backup };
       if (same(after.bytes, now.bytes)) {
         throw new CodingError(problem && isRefusal(problem) ? `Das Steuergerät hat die Änderung abgelehnt (Grund ${hex([problem.code])}). Es ist alles wie vorher.` : 'Die Änderung wurde nicht übernommen. Es ist alles wie vorher.', 'nothing', { backup });
@@ -360,14 +480,19 @@
 
     async _checkCar() {
       const { bus } = this;
+      await bus._refresh();
       await bus._close();
-      const volts = await bus.elm.voltage();
-      if (volts == null) throw new CodingError('Die Spannung lässt sich nicht messen. Ohne diese Prüfung wird nichts geschrieben.');
-      if (volts < MIN_VOLTS) throw new CodingError(`Die Batterie ist mit ${volts.toLocaleString('de-DE')} V zu schwach zum Codieren. Schließe ein Ladegerät an.`);
+      await this._checkVolts();
       const rpm = await engineSpeed(bus);
       if (rpm === null) throw new CodingError('Die Drehzahl lässt sich nicht lesen. Ohne diese Prüfung wird nichts geschrieben.');
       if (rpm > 0) throw new CodingError('Der Motor läuft. Schalte ihn aus und lass die Zündung an.');
       await bus._close();
+    }
+
+    async _checkVolts() {
+      const volts = await this.bus.elm.voltage();
+      if (volts == null) throw new CodingError('Die Spannung lässt sich nicht messen. Ohne diese Prüfung wird nichts geschrieben.');
+      if (volts < MIN_VOLTS) throw new CodingError(`Die Batterie ist mit ${volts.toLocaleString('de-DE')} V zu schwach zum Codieren. Schließe ein Ladegerät an.`);
     }
 
     _save(now) {
@@ -379,15 +504,17 @@
         const last = parseBackup(this.store.load()).pop();
         kept = !!last && last.part === now.part && last.number === now.number && last.kind === now.kind && same(last.bytes, now.bytes);
       } catch (e) { /* zum Beispiel kein Speicherplatz */ }
-      if (!kept) throw new CodingError('Die Sicherung ließ sich nicht speichern. Es wurde nichts geschrieben.');
+      if (!kept) throw new CodingError('Die Sicherung ließ sich nicht speichern. Es ist nichts geändert.');
       return parseBackup(entry)[0];
     }
 
     async _send(payload) {
-      if (!this.writable || payload[0] !== 0x3b || payload[1] !== 0x9a) throw new Error('Dieser Befehl ist hier gesperrt.');
+      const open = this.writable || this.ticket === hex(payload);
+      this.ticket = null; // gilt nur für ein Mal
+      if (!open || payload[0] !== 0x3b || payload[1] !== 0x9a) throw new Error('Dieser Befehl ist hier gesperrt.');
       return sendConfirmed(this.bus, payload);
     }
   }
 
-  root.CODING = { WRITE_ENABLED, READABLE, WRITE_LIST, CodingBus, CodingError, parseCoding, parseIdent, parseLong, formatBackup, parseBackup, writeRequest, changeAllowed, openSession, engineSpeed, sendConfirmed };
+  root.CODING = { WRITE_ENABLED, READABLE, WRITE_LIST, RELEASED, fixState, unfinished, isRefusal, CodingBus, CodingError, parseCoding, parseIdent, parseLong, formatBackup, parseBackup, writeRequest, changeAllowed, openSession, engineSpeed, sendConfirmed };
 })(window);

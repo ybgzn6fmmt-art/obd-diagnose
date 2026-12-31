@@ -2,7 +2,7 @@
 
 Web-App zum Auslesen von Fehlercodes und Messwerten über einen ELM327-Adapter mit Bluetooth Low Energy.
 
-- **VW, Audi, Seat, Škoda (etwa 2004 bis 2010):** die verbauten Steuergeräte und Messwertblöcke über das VW-Protokoll TP 2.0 mit KWP2000, außer Bremsen und Airbag. Dieser Teil liest nur, bis auf das Löschen von Fehlercodes bei einigen Steuergeräten.
+- **VW, Audi, Seat, Škoda (etwa 2004 bis 2010):** die verbauten Steuergeräte und Messwertblöcke über das VW-Protokoll TP 2.0 mit KWP2000, außer Bremsen und Airbag. Dieser Teil liest nur, bis auf wenige einzeln freigegebene Ausnahmen, siehe „Grenzen“.
 - **Andere Autos:** Fehlercodes und Istwerte des Motors über Standard-OBD2. Hier lassen sich Fehlercodes auch löschen.
 
 ## Auf dem iPhone
@@ -44,9 +44,9 @@ gehört also nicht ungeprüft in öffentliche Foren oder Issues.
 - `guides.js`: Fehlersuche zu Fehlercodes: Bedeutung, Ursachen, Schritte, mit Quellen
 - `vwtargets.js`: Namen und Sollwerte der Messwertfelder, mit Quellen
 - `vwsim.js`: nachgebauter Golf 5 für Demo und Tests
-- `coding.js`: Codierung der Komfort-Steuergeräte lesen und sichern. Das Ändern ist gesperrt und nur gegen den Simulator gebaut
+- `coding.js`: Codierung der Komfort-Steuergeräte lesen, sichern und ändern. Am echten Auto gehen nur die zwei Korrekturen in `RELEASED`, alles andere nur gegen den Simulator
 - `codingfunctions.js`, `codingview.js`, `CODIEREN.md`: Bereich Codieren mit Rechercheergebnissen und offenen Punkten
-- `extras.js`: Schalter für die Zusatzbereiche Turbo und Motor, Codieren, Service und Stellgliedtest. Alle sind sichtbar, am echten Auto lesen sie nur
+- `extras.js`: Schalter für die Zusatzbereiche Turbo und Motor, Codieren, Service und Stellgliedtest. Alle sind sichtbar, am echten Auto lesen sie nur, bis auf die Ausnahmen unter „Grenzen“
 - `turbo.js`, `turboview.js`: Ladedruck und Motorwerte live, Messung mit Ergebnis. Nur Lesen
 - `workshop.js`: einziger Weg für Service und Stellgliedtest, etwas am Auto zu verändern oder zu bewegen. Am echten Auto gesperrt, bis auf das, was dort in `RELEASED` steht. Merkt sich, wenn beim Schließen der Seite noch etwas lief, und warnt beim nächsten Öffnen
 - `service.js`, `serviceview.js`, `SERVICE.md`: Bereich Service
@@ -60,7 +60,10 @@ gehört also nicht ungeprüft in öffentliche Foren oder Issues.
 - Nur im Stand auslesen, nicht während der Fahrt.
 - Neuere Modelle ab etwa 2010 nutzen meist ein anderes Protokoll (UDS), das die App nicht spricht.
 - Die Bedeutung der Messwertfelder hängt vom Steuergerät ab. Formeln, Namen und Sollwerte stammen aus freien Quellen, nicht von VW. Sollwerte gibt es nur dort, wo eine Quelle sie nennt: für den Motor, die Lenkhilfe und die Klimaanlage. Welche das ist, steht in `vwtargets.js`.
-- Im VW-Modus löscht die App am echten Auto ab Version 12 Fehlercodes, aber nur bei Klima, Bordnetz, Kombiinstrument, Gateway, Türen vorn, Komfortsystem, Anhänger und Einparkhilfe. Codieren, Anpassungen und Stellgliedtest sind dort gesperrt und laufen nur gegen den nachgebauten Golf.
+- Im VW-Modus geht am echten Auto nur das, was einzeln freigegeben ist. Alles andere, was etwas verändert oder bewegt, läuft nur gegen den nachgebauten Golf. Freigegeben sind:
+  - ab Version 12 das Löschen von Fehlercodes bei Klima, Bordnetz, Kombiinstrument, Gateway, Türen vorn, Komfortsystem, Anhänger und Einparkhilfe. Beim Anhänger hat es am 31.12.2026 am Auto geklappt.
+  - ab Version 13 zwei Korrekturen unter „Codieren“: Scheinwerferreinigung abmelden (nur Bordnetz 3C0937049E) und altes Radio abmelden (nur Gateway 1K0907530K). Beides lässt sich zurückstellen und ist am Auto noch nicht getestet.
+  - ab Version 13 der Stellgliedtest am Kombiinstrument, am Auto noch nicht getestet.
 
 ## Quellen
 

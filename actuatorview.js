@@ -8,7 +8,7 @@
   //   exclusive(fn), getModules(bus, onStep, stopped), moduleName(module), copyText(text, button), errorText(e)
   root.ACTUATORVIEW = function (env) {
     const { BEFORE, WARNING, ANSWERS, UNCLEAR, NO_FAULT, identify, track, valueText, ending, report } = root.ACTUATORS;
-    const { WorkBus, RULES } = root.WORKSHOP;
+    const { WorkBus, RULES, RELEASED } = root.WORKSHOP;
     const areas = root.ACTUATORS.AREAS.filter((a) => RULES.test.includes(a.number));
     const box = document.getElementById('actuators');
 
@@ -52,11 +52,23 @@
 
     // ---------- Was gerade möglich ist ----------
 
+    const LOCKED = ['Am Auto noch gesperrt', 'Am Auto geht zuerst nur der Tacho. Dieser Bereich kommt dran, wenn das sauber geklappt hat. In der Demo kannst du ihn schon ausprobieren.'];
+
+    // Am Auto sind nur einzelne Bereiche freigegeben, siehe RELEASED in workshop.js. Vor der Suche ist die Busadresse
+    // noch nicht bekannt, danach muss sie auch passen.
+    function isOpen(a) {
+      const { bus } = env.session();
+      if (!bus) return false;
+      const work = new WorkBus(bus);
+      const module = found && found.find((m) => m.number === a.number);
+      return module ? work.permits('test', module) : work.allowed || (!!RELEASED.test && a.number in RELEASED.test.units);
+    }
+
     // Liefert, warum gar kein Test möglich ist, oder null.
     function blocked() {
       const { bus } = env.session();
       if (!bus) return ['Nur zum Ansehen', 'Du bist mit keinem Auto verbunden. In der Demo kannst du den Test ausprobieren.'];
-      if (!new WorkBus(bus).allowed) return ['Am Auto noch gesperrt', 'Zuerst muss das Auslesen an deinem Auto sauber geklappt haben. Bis dahin läuft der Test nur in der Demo.'];
+      if (!areas.some(isOpen)) return LOCKED;
       if (bus.engineOnly) return ['Dein Adapter erreicht nur den Motor', 'Für den Test braucht es einen Adapter, der alle Steuergeräte erreicht.'];
       return null;
     }
@@ -88,7 +100,7 @@
 
     async function start() {
       const { bus, demo, scanning } = env.session();
-      if (job || blocked() || !isFound(area)) return;
+      if (job || blocked() || !isFound(area) || !isOpen(area)) return;
       if (scanning) {
         problem = 'Die App liest gerade die Steuergeräte aus. Warte, bis sie fertig ist, und tippe dann noch einmal.';
         render();
@@ -170,11 +182,13 @@
       if (stop) nodes.push(notice(stop));
       else if (seeking) nodes.push(el('p', seeking.text, 'note'));
       else if (problem) nodes.push(el('p', problem, 'note bad'), button('Noch einmal suchen', 'act-wide', draw));
+      if (!stop && !areas.every(isOpen)) nodes.push(notice(['Am Auto geht zuerst nur der Tacho', 'Dort bewegt sich nur etwas hinter Glas. Die anderen Bereiche kommen dran, wenn das sauber geklappt hat. In der Demo kannst du schon alle ausprobieren.']));
       nodes.push(...areas.map((a) => {
         const b = button(null, 'area', () => { area = a; go('area'); });
         b.append(el('b', title(a)), el('span', a.about, 'soft'));
         if (a.confirm) b.append(el('span', 'Höchste Warnstufe, Einklemmgefahr', 'warn'));
-        if (found) b.append(el('span', isFound(a) ? 'Gefunden' : 'In deinem Auto nicht gefunden', isFound(a) ? 'act-found' : 'soft'));
+        if (!stop && !isOpen(a)) b.append(el('span', 'Am Auto noch gesperrt', 'soft'));
+        else if (found) b.append(el('span', isFound(a) ? 'Gefunden' : 'In deinem Auto nicht gefunden', isFound(a) ? 'act-found' : 'soft'));
         return b;
       }));
       if (runs.length) nodes.push(button(runs.length > 1 ? `Alle ${runs.length} Ergebnisse kopieren` : 'Ergebnis kopieren', 'act-wide', (e) => env.copyText(runs.map(report).join('\n'), e.currentTarget)));
@@ -207,7 +221,7 @@
       const opened = new Set([...box.querySelectorAll('details[open]')].map((d) => d.dataset.name));
       const stop = blocked();
       const nodes = [heading(title(area))];
-      if (stop) nodes.push(notice(stop));
+      if (stop || !isOpen(area)) nodes.push(notice(stop || LOCKED));
       else if (seeking || problem) nodes.push(el('p', problem || seeking.text, problem ? 'note bad' : 'note'));
       else if (!isFound(area)) nodes.push(notice(['Nicht gefunden', 'Dieses Steuergerät hat sich in deinem Auto nicht gemeldet.']));
       else nodes.push(button('Test vorbereiten', 'main act-wide', () => go('ask')));

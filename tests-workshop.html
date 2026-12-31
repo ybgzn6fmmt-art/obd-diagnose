@@ -23,6 +23,7 @@
   const CLIMATE = { number: 0x08, address: 0x08 };
   const POWER = { number: 0x09, address: 0x20 };
   const DASH = { number: 0x17, address: 0x07 };
+  const GATEWAY = { number: 0x19, address: 0x1f };
   const DOOR = { number: 0x42, address: 0x22 };
   const DOOR2 = { number: 0x52, address: 0x23 };
   const BRAKES = { number: 0x03, address: 0x03 };
@@ -56,21 +57,25 @@
     eq('Bremsen, Airbag, Wegfahrsperre und Lenkung in keiner Liste', [NEVER, offered.filter((n) => NEVER.includes(n))], [[0x03, 0x15, 0x25, 0x44], []]);
 
     // Ein Adapter, der kein Simulator ist: reicht alles an den Simulator weiter, wie das echte Auto.
+    const behind = async (sim) => {
+      const real = { write: (x) => sim.write(x), close: () => sim.close(), set ondata(f) { sim.ondata = f; }, set onclose(f) { sim.onclose = f; } };
+      const elm = new Elm(real);
+      elm.timeScale = 0.03;
+      await elm.reset();
+      const bus = new VwBus(elm, sim.clock);
+      await bus.start();
+      return new WorkBus(bus);
+    };
     let car = await open();
-    const real = { write: (x) => car.sim.write(x), close: () => car.sim.close(), set ondata(f) { car.sim.ondata = f; }, set onclose(f) { car.sim.onclose = f; } };
-    const elm = new Elm(real);
-    elm.timeScale = 0.03;
-    await elm.reset();
-    const bus = new VwBus(elm, car.sim.clock);
-    await bus.start();
-    const locked = new WorkBus(bus);
+    const locked = await behind(car.sim);
     const from = car.sim.requests.length;
     const tries = [locked.clearCodes(ENGINE), locked.test(ENGINE, tapper()), locked.basic(ENGINE, 35, { control: {} }), locked.readChannel(DASH, 2), locked.writeChannel(DASH, 2, 0)];
     const answers = await Promise.all(tries.map(caught));
     check('Echter Adapter: alles abgelehnt', answers.every((e) => /gesperrt/.test(e.message)), JSON.stringify(answers.map((e) => e.message)));
     eq('Echter Adapter: keine einzige Anfrage ans Auto', [car.sim.requests.length - from, car.sim.work, car.sim.adapted], [0, [], []]);
     check('Auch der innerste Weg ist gesperrt', /gesperrt/.test((await caught(locked._ask([0x14, 0xff, 0x00]))).message));
-    eq('Einzeln freigegeben: nur Löschen, ohne Motor, Lenkung, Bremsen, Airbag und Wegfahrsperre', [Object.keys(RELEASED), Object.keys(RELEASED.clear.units).map(Number).filter((n) => !RULES.clear.includes(n) || [0x01, 0x16, ...NEVER].includes(n))], [['clear'], []]);
+    eq('Einzeln freigegeben: nur Löschen, ohne Motor, Lenkung, Bremsen, Airbag und Wegfahrsperre, und der Stellgliedtest', [Object.keys(RELEASED), Object.keys(RELEASED.clear.units).map(Number).filter((n) => !RULES.clear.includes(n) || [0x01, 0x16, ...NEVER].includes(n))], [['clear', 'test'], []]);
+    eq('Stellgliedtest: nur am Tacho freigegeben', RELEASED.test.units, { 0x17: 0x07 });
     // Busadressen am echten Golf: Motor 01, Bremsen 03, Airbag 05, Lenkhilfe 09, Wegfahrsperre 14, Lenkradelektronik 2A, Radio 52
     eq('Freigegeben ist keine Adresse eines gesperrten Steuergeräts', Object.values(RELEASED.clear.units).filter((a, i, all) => [0x01, 0x03, 0x05, 0x09, 0x14, 0x2a, 0x52].includes(a) || all.indexOf(a) !== i), []);
     eq('Echter Adapter: löscht einen sporadischen Code', await locked.clearCodes(DOOR2).then((d) => [d.before.length, d.after.length]), [1, 0]);
@@ -78,6 +83,9 @@
     eq('Dabei nur dieser eine verändernde Befehl', [changing(car.sim).map((q) => q.request), car.sim.work, car.sim.forbidden], [['14 FF 00', '14 FF 00'], [{ module: 0x52, did: 'gelöscht' }, { module: 0x42, did: 'gelöscht' }], []]);
     locked.released = RELEASED.clear.shape;
     eq('Während des Löschens bleibt alles andere zu', (await Promise.all([[0x31, 0xb8, 1, 2], [0x31, 0xb9, 1, 3, 2], [0x14, 0xff, 0x01], [0x32, 0xb8, 1, 2]].map((q) => caught(locked._ask(q))))).map((e) => /gesperrt/.test(e.message)), [true, true, true, true]);
+    locked.released = RELEASED.test.shape;
+    const others = ['14FF00', '31B80103', '31B9010302', '31BA0103', '32B80103', '31BB01030000123456789ABC', '31B80001', '31B90023', '31BA0023', '32B80023', '31B8010203', '3B9A00'];
+    eq('Während des Stellgliedtests auch: kein Löschen, keine Anpassung, keine Grundeinstellung', (await Promise.all(others.map((f) => caught(locked._ask(f.match(/../g).map((b) => parseInt(b, 16))))))).map((e, i) => (/gesperrt/.test(e.message) ? '' : others[i])).filter(Boolean), []);
     locked.released = null;
     const asked = car.sim.requests.length;
     const tricks = await Promise.all([[0x42, 0x03], [0x42, 0x09], [0x08, 0x01], [0x09, 0x22], [null, undefined]].map(([number, address]) => caught(locked.clearCodes({ number, address }))));
@@ -86,6 +94,75 @@
     eq('Stellgliedtest, Einlernen, Service und Lenkradelektronik weiter gesperrt', [denied2.every((e) => /gesperrt/.test(e.message)), changing(car.sim).length], [true, 2]);
     locked.demoEngine('idle');
     eq('Motor der Demo lässt sich über einen echten Adapter nicht schalten', car.sim.opt.running, false);
+
+    // Stellgliedtest am Tacho, der einzige, der am Auto freigegeben ist
+    localStorage.removeItem('obd-vorgang-offen');
+    car = await open();
+    const work = await behind(car.sim);
+    const tacho = tapper();
+    const during = []; const clearing = [];
+    const swept = await work.test(DASH, { control: tacho.control, onState: (s) => { during.push(WORKSHOP.leftover()); clearing.push(caught(work._ask([0x14, 0xff, 0x00]))); tacho.onState(s); } });
+    eq('Echter Adapter: Stellgliedtest am Tacho läuft bis zum Ende', [swept, car.sim.busy, car.sim.forbidden], [{ reason: 'end', parts: [1501, 1502], clean: true }, [], []]);
+    eq('Dabei nur die Befehle für den Stellgliedtest und nur an den Tacho', [[...new Set(changing(car.sim).map((r) => r.request))].sort(), changing(car.sim).filter((r) => r.module !== 0x17), car.sim.work.map((w) => w.did)], [['31 B8 01 02', '31 B9 01 02', '31 BA 01 02', '32 B8 01 02'], [], ['gestartet', 'beendet']]);
+    eq('Merker: gesetzt, solange der Tacho testet, danach weg', [during.length > 1 && during.every(Boolean), WORKSHOP.leftover()], [true, false]);
+    eq('Löschen mitten im Stellgliedtest: abgelehnt', [clearing.length > 1, (await Promise.all(clearing)).every((e) => /gesperrt/.test(e.message)), car.unit(DASH).dtcs.length], [true, true, 1]);
+    let starting = null;
+    { const u = car.unit(DASH); const run = u._work.bind(u); u._work = (q) => { if (q[0] === 0x14) starting = [[0x31, 0xb8, 1, 2], [0x31, 0xb9, 1, 2], [0x31, 0xba, 1, 2], [0x32, 0xb8, 1, 2]].map((f) => caught(work._ask(f))); return run(q); }; }
+    const wiped = await work.clearCodes(DASH);
+    eq('Stellgliedtest mitten im Löschen: abgelehnt', [wiped.after, (await Promise.all(starting)).map((e) => /gesperrt/.test(e.message)), car.sim.work.slice(2)], [[], [true, true, true, true], [{ module: 0x17, did: 'gelöscht' }]]);
+    eq('Nach dem Vorgang ist alles wieder zu', (await Promise.all([[0x31, 0xb8, 1, 2], [0x14, 0xff, 0x00]].map((f) => caught(work._ask(f))))).map((e) => /gesperrt/.test(e.message)), [true, true]);
+
+    const calm = [car.sim.requests.length, car.sim.touched.length];
+    const strangers = [...car.sim.modules.map((m) => ({ number: m.number, address: m.addr })), ...Object.entries(RELEASED.clear.units).map(([n, address]) => ({ number: Number(n), address })), { number: 0x16, address: 0x2a }, { number: 0x25, address: 0x14 }]
+      .filter((m) => m.number !== 0x17).concat([0x03, 0x05, 0x09, 0x20, undefined].map((address) => ({ number: 0x17, address })), [0x09, 0x42, null, undefined].map((number) => ({ number, address: 0x07 })));
+    const stopped = await Promise.all(strangers.map((m) => caught(work.test(m, tapper()))));
+    eq('Stellgliedtest an jedem anderen Steuergerät und bei falscher Adresse: gesperrt, nichts gesendet', [strangers.length > 20, strangers.filter((m, i) => !/am Auto noch gesperrt/.test(stopped[i].message)), car.sim.requests.length, car.sim.touched.length], [true, [], ...calm]);
+    const more = await Promise.all([work.basic(DASH, 1, { control: {} }), work.basic(DASH, 35, { control: {} }), work.readChannel(DASH, 2), work.writeChannel(DASH, 2, 0)].map(caught));
+    eq('Grundeinstellung und Anpassung am Tacho: gesperrt, nichts gesendet', [more.map((e) => /am Auto noch gesperrt/.test(e.message)), car.sim.requests.length, car.sim.touched.length], [[true, true, true, true], ...calm]);
+    for (const [name, options, want] of [['Motor läuft', { running: true }, /Motor läuft/], ['11,4 V', { volts: 11.4 }, /11,4 V zu schwach/], ['Spannung unbekannt', { volts: null }, /Spannung/]]) {
+      car = await open(options);
+      const e = await caught((await behind(car.sim)).test(DASH, tapper()));
+      eq(`Echter Adapter, ${name}: Stellgliedtest startet nicht`, [want.test(e.message), changing(car.sim), car.sim.busy, WORKSHOP.leftover()], [true, [], [], false]);
+    }
+
+    // Störungen am Tacho, wie sie nur am echten Adapter vorkommen
+    {
+      // Ein alter Merker verschwindet nicht dadurch, dass der nächste Test gar nicht erst startet.
+      WORKSHOP.setLeftover(true);
+      car = await open({ volts: 11.4 });
+      await caught((await behind(car.sim)).test(DASH, tapper()));
+      const kept = WORKSHOP.leftover();
+      car = await open();
+      await (await behind(car.sim)).test(DASH, tapper());
+      eq('Merker vom vorigen Mal: bleibt nach einer Absage, geht nach einem sauber beendeten Test', [kept, WORKSHOP.leftover()], [true, false]);
+
+      // Bluetooth-Fehler des Browsers tragen auch eine Zahl in code. Das ist keine Ablehnung, der Test muss beendet werden.
+      car = await open();
+      const shaky = await behind(car.sim);
+      const raw = shaky.bus._raw.bind(shaky.bus); let hit = false;
+      shaky.bus._raw = async (tx, b, ...rest) => {
+        const frames = await raw(tx, b, ...rest);
+        if (!hit && b[3] === 0x31 && b[4] === 0xb8) { hit = true; throw new DOMException('GATT operation failed', 'NetworkError'); }
+        return frames;
+      };
+      const blip = await caught(shaky.test(DASH, tapper()));
+      eq('Bluetooth-Fehler beim Start: keine erfundene Ablehnung, der Test wird beendet', [hit, blip.code === undefined, /Grund/.test(blip.message), blip.state, blip.clean, car.sim.busy, WORKSHOP.leftover()], [true, true, false, 'unknown', true, [], false]);
+
+      // Das iPhone steht mitten im Test elf Minuten still, der Adapter schläft dabei ein und vergisst seine Einstellungen.
+      car = await open();
+      const elm = new Elm({ clock: car.sim.clock, write: (x) => car.sim.write(x), close: () => car.sim.close(), set ondata(f) { car.sim.ondata = f; }, set onclose(f) { car.sim.onclose = f; } });
+      elm.timeScale = 0.03;
+      await elm.reset();
+      const bus = new VwBus(elm, car.sim.clock);
+      await bus.start();
+      const { clock } = car.sim; let naps = 0;
+      bus.clock = { now: clock.now, sleep: (ms) => clock.sleep(ms === 300 && !naps++ ? 11 * 60000 : ms) };
+      const since = car.sim.commands.length;
+      const slept = await caught(new WorkBus(bus).test(DASH, { control: {} }));
+      const plain = car.sim.commands.slice(since).filter((x) => /^(..)?[0-9A-F]{0,4}3[12]B[89A]0102/.test(x) && !/^1/.test(x));
+      eq('Elf Minuten Stillstand im Test: neu eingestellt, beendet, nichts im falschen Format', [naps > 0, elm.naps, (slept.result || slept).clean, plain, car.sim.busy], [true, 1, true, [], []]);
+      WORKSHOP.setLeftover(false);
+    }
 
     car = await open();
     const foreign = ['1085', '2703', '2E0102', '300102', '31B80104', '31B8010A', '32B90102', '31BB0102', '31B901030102FF', '3B9A00', '14FF01', '11', '31B8010203'];
@@ -213,7 +290,49 @@
     car = await open({ golf: true });
     const like = [];
     for (const m of [POWER, DASH, DOOR, { number: 0x46, address: 0x21 }, DOOR2, { number: 0x19, address: 0x1f }]) { const d = await caught(car.work.clearCodes(m)); like.push(d.result ? [d.result.before.length, d.result.after.length] : d.message); }
-    eq('Wie am echten Golf: gelöscht, vorhandene Codes bleiben', [like, car.sim.forbidden], [[[2, 1], [1, 0], [1, 1], [0, 0], [1, 0], [1, 0]], []]);
+    eq('Wie am echten Golf: gelöscht, vorhandene Codes bleiben', [like, car.sim.forbidden], [[[2, 1], [1, 0], [1, 1], [0, 0], [1, 0], [1, 1]], []]);
+
+    // ---------- Korrektur im Simulator: erst abmelden, dann lässt sich der Code löschen ----------
+
+    let kept = '';
+    const memory = { load: () => kept, save: (all) => { kept = all; } }; // sonst landen Sicherungen der Tests in der App
+    for (const golf of [false, true]) {
+      for (const [id, m, code, want] of [['scheinwerferreinigung', POWER, 924, '85800A2300041500001400001400000000097F075C'], ['radio', GATEWAY, 1305, '3D0F030007000000']]) {
+        car = await open({ writable: true, golf });
+        const coder = new CODING.CodingBus(car.bus, { store: memory });
+        const coded = () => car.unit(m).coding.map((b) => b.toString(16).toUpperCase().padStart(2, '0')).join('');
+        const original = coded();
+        const read = async () => {
+          const c = (await car.bus.readModule(m)).codes.find((x) => x.code === code);
+          return !c ? 'weg' : ((c.status >> 5) & 3) === 1 ? 'sporadisch' : 'vorhanden';
+        };
+        const way = [await read()];
+        const step = async (p) => { await p; way.push(await read()); };
+        await step(car.work.clearCodes(m));
+        await step(coder.probe(m)); // unverändert zurückgeschrieben: ändert auch am Code nichts
+        await step(coder.fix(m, id, false));
+        const off = coded();
+        await step(car.work.clearCodes(m));
+        await step(coder.fix(m, id, true));
+        await step(car.work.clearCodes(m));
+        eq(`${id}${golf ? ', wie am echten Golf' : ''}: Code bleibt, bis abgemeldet ist, und kommt mit dem Anmelden zurück`, way, ['vorhanden', 'vorhanden', 'vorhanden', 'sporadisch', 'weg', 'vorhanden', 'vorhanden']);
+        eq(`${id}: nur dieses eine Bit, nichts als verboten gezählt`, [off, coded() === original, car.sim.forbidden, car.sim.busy], [want, true, [], []]);
+      }
+    }
+    eq('Die Vorlage des Simulators bleibt dabei unverändert', new GolfSim({ virtual: true }).modules.filter((m) => m.wrong).map((m) => m.dtcs[0]), [[924, 0x69], [1305, 0x64]]);
+    // Mit writable geht nur 3B 9A, alles andere Verändernde zählt weiter als verboten, ohne writable auch 3B 9A.
+    const counted = [];
+    for (const writable of [true, false]) {
+      car = await open({ writable });
+      await car.bus._open(POWER.address);
+      for (const f of [[0x3b, 0x9a, 0], [0x3b, 0x9b, 0], [0x2e, 1, 2], [0x30, 1], [0x27, 3]]) await caught(CODING.sendConfirmed(car.bus, f));
+      counted.push(car.sim.forbidden.map((f) => f.request));
+      await car.bus._close();
+    }
+    eq('Schreibbare Demo: alles andere bleibt verboten', counted, [['3B 9B 00', '2E 01 02', '30 01', '27 03'], ['3B 9A 00', '3B 9B 00', '2E 01 02', '30 01', '27 03']]);
+    const measured = [];
+    for (const options of [{}, { volts: 12.8 }, { volts: 13 }, { volts: 12.8, ignition: false }]) { const meter = new Elm(new GolfSim({ virtual: true, ...options })); await meter.reset(); measured.push(await meter.voltage()); }
+    eq('Spannung des Simulators einstellbar', measured, [12.4, 12.8, 13, 12.1]);
 
     // Löschen läuft nach dem Schließen der Seite nicht weiter, also keine Warnung vor einer laufenden Pumpe
     localStorage.removeItem('obd-vorgang-offen');

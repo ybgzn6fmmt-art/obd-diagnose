@@ -40,6 +40,16 @@
     for (const n of [0x01, 0x16, 0x44]) for (let s = 0; s < 16; s++) for (const c of [943, 16347, 65000]) if (help(n, { code: c, status: 0x60 + s }).steps.some((t) => /Lösche den/.test(t))) silly.push([n, s, c]);
     eq('Kein Rat zum Löschen, wo es gesperrt ist', silly, []);
 
+    // Verweise auf die zwei Korrekturen unter „Codieren“
+    const washer = help(0x09, { code: 924, status: 0x6b }); const radio = help(0x19, { code: 1305, status: 0x64 });
+    const at = (h, pattern) => h.steps.findIndex((t) => pattern.test(t));
+    const [offWasher, offRadio] = [at(washer, /„Extras“, „Codieren“.*„Korrekturen“ den Punkt „Scheinwerferreinigung abmelden“/), at(radio, /„Extras“, „Codieren“.*„Korrekturen“ den Punkt „Altes Radio abmelden“/)];
+    eq('00924 und 01305: erst abmelden, danach löschen und neu lesen', [offWasher, offRadio].map((n, i) => n >= 0 && at([washer, radio][i], /^Lösche den Fehler unter „Extras“, „Service“\. Schalte die Zündung aus/) > n), [true, true]);
+    check('Beide nur, wenn die App es anbietet, und noch nicht am Auto getestet', [washer.steps[offWasher], radio.steps[offRadio]].every((t) => /Bietet dir die App/.test(t) && /noch nicht getestet/.test(t)));
+    check('00924: Xenon bleibt Pflicht', /Xenon.*Pflicht.*reparieren und nicht abmelden/.test(washer.care));
+    check('01305: danach Radio und Lenkradtasten prüfen, sonst zurück', /Radio und Lenkradtasten.*„Wieder anmelden“/.test(radio.steps[radio.steps.length - 1]));
+    eq('Kein Byte und Bit im Text, nichts Überholtes', texts.filter((t) => /\bBytes?\b|\bBits?\b|kann es noch nicht/.test(t)), []);
+
     const box = details(0x42, heat, [heat, lamp]);
     const order = box.textContent;
     check('Warnung steht vor den Schritten', order.indexOf('gelbe Stecker') < order.indexOf('So gehst du vor'));
