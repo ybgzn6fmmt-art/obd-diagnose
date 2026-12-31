@@ -3,7 +3,7 @@
 (function (root) {
   'use strict';
 
-  // Bleibt false, bis das Auslesen aller Steuergeräte am echten Auto geklappt hat und der Ablauf
+  // Bleibt false, bis das Auslesen am echten Auto sauber geklappt hat und der Ablauf
   // aus CODIEREN.md, „Erster Test am Auto“, durchgegangen ist. Absichtlich kein Schalter in der Oberfläche.
   const WRITE_ENABLED = false;
 
@@ -189,7 +189,7 @@
   // ein Teil, ist die Nachricht unvollständig, und das Steuergerät führt sie nicht aus.
   async function sendConfirmed(bus, payload) {
     const c = bus.channel;
-    c.early = [];
+    await bus._drain();
     const body = [payload.length >> 8, payload.length & 255, ...payload];
     let frames = [];
     for (let i = 0; i < body.length; i += 7) {
@@ -211,7 +211,7 @@
   async function sendPart(bus, frame, next, last) {
     const c = bus.channel;
     for (let i = 0; i < RESENDS; i++) {
-      const frames = await bus._raw(c.tx, frame, last ? c.single && 2 : 1);
+      const frames = await (last ? bus._say(frame, c.single ? 2 : 0) : bus._raw(c.tx, frame, 1));
       if (frames.some((f) => f.data[0] === 0xa8)) {
         bus.channel = null;
         break;
@@ -297,7 +297,7 @@
 
     _guarded(module, plan, always = false) {
       return this.bus._exclusive(async () => {
-        if (!this.writable) throw new CodingError('Das Schreiben ist abgeschaltet. Zuerst muss das Auslesen aller Steuergeräte am echten Auto geklappt haben.');
+        if (!this.writable) throw new CodingError('Das Schreiben ist abgeschaltet. Zuerst muss das Auslesen am echten Auto sauber geklappt haben.');
         try {
           return await this._write(module, plan, always);
         } finally {

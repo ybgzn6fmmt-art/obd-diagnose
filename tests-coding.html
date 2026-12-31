@@ -188,7 +188,8 @@
     const reading = (number, part, code) => ({ number, kind: code.length > 6 ? 'long' : 'short', part, component: '', bytes: bytes(code), error: null });
     const stateAt = (id, ...list) => { const s = look(byId(id), new Map(list.map((c) => [c.number, c]))); return [s.state, s.sure]; };
 
-    eq('34 Funktionen, jede mit eigener Kennung', [LIST.length, new Set(LIST.map((f) => f.id)).size], [34, 34]);
+    eq('29 Funktionen, jede mit eigener Kennung', [LIST.length, new Set(LIST.map((f) => f.id)).size], [29, 29]);
+    eq('Was an diesem Auto nicht geht, fehlt', ['notbremsblinken', 'abbiegelicht', 'spiegel-anklappen', 'zeigertest', 'anhaenger'].filter(byId), []);
     eq('Funktionen: jede mit Name, Thema, Einschätzung, Risiko und Quelle', LIST.filter((f) => !f.name || !TOPICS.includes(f.topic) || !CHANCES[f.chance] || !['gering', 'mittel'].includes(f.risk)
       || !f.sources.length || f.sources.some((s) => !s.name || !/^https?:\/\/\S+$/.test(s.url))).map((f) => f.id), []);
     const units = new Set(LIST.flatMap((f) => [f.number, ...f.spots.map((s) => s.number)]));
@@ -201,7 +202,7 @@
     // Die Haken, die die Quellenseiten zu ihren eigenen Beispielen zeigen
     const pageE = reading(0x09, '3C0937049E', 'A3070E07000508010000000000000000000A7F4F5C');
     const pageAE = reading(0x09, '3C0937049AE', '21069E0700041500470A00000F00000000297F035C0000');
-    const shown = { 'leaving-home': 'an an', 'coming-home': 'an aus', komfortblinken: 'an an', dauerfahrlicht: 'aus aus', 'heckwischer-rueckwaerts-dauer': 'aus aus', 'heckwischer-rueckwaerts-intervall': 'aus aus', 'traenenwischen-hinten': 'aus aus', 'rueckfahrlicht-heckklappe': 'aus aus', notbremsblinken: 'aus an', 'nebel-aus-bei-fernlicht': 'aus an', 'led-kennzeichen': 'aus aus', 'nebelschluss-zwei': 'aus aus' };
+    const shown = { 'leaving-home': 'an an', 'coming-home': 'an aus', komfortblinken: 'an an', dauerfahrlicht: 'aus aus', 'heckwischer-rueckwaerts-dauer': 'aus aus', 'heckwischer-rueckwaerts-intervall': 'aus aus', 'traenenwischen-hinten': 'aus aus', 'rueckfahrlicht-heckklappe': 'aus aus', 'nebel-aus-bei-fernlicht': 'aus an', 'led-kennzeichen': 'aus aus', 'nebelschluss-zwei': 'aus aus' };
     eq('Bordnetz: Zustand wie auf den Quellenseiten', Object.fromEntries(Object.keys(shown).map((id) => [id, `${stateAt(id, pageE)[0]} ${stateAt(id, pageAE)[0]}`])), shown);
     eq('Bordnetz: belegt', Object.keys(shown).every((id) => stateAt(id, pageE)[1] && stateAt(id, pageAE)[1]), true);
     const long30 = reading(0x09, '3C0937049AJ', 'A3070E07000508010000000000000000000A7F4F5C'.padEnd(60, '0'));
@@ -218,14 +219,14 @@
     eq('Gesperrte Fernbedienung zählt als aus', stateAt('fenster-funk-auf', locked)[0], 'aus');
     const doorLeft = reading(0x42, '1K0959701AC', '0000B4'); const doorRight = reading(0x52, '1K0959702AC', '0001B4');
     eq('Türen: beide Seiten, Beifahrertür ungeprüft', [stateAt('fenster-automatik', doorLeft), stateAt('fenster-automatik', doorLeft, doorRight), stateAt('tuerlicht', doorLeft, doorRight), stateAt('fenster-automatik', doorLeft, reading(0x52, '1K0959702AC', '0001A4'))], [['an', true], ['an', false], ['aus', false], ['teilweise', false]]);
-    eq('Fahrertür: nur AC ist belegt, Spiegelanklappen nie', [stateAt('fenster-automatik', reading(0x42, '1K0959701P', '0000B4')), stateAt('spiegel-anklappen', doorLeft)], [['an', false], ['aus', false]]);
-    eq('Stelle in Worten', [place(byId('fenster-automatik').spots[0]), place(byId('spiegel-anklappen').spots[0]), place(byId('nebelschluss-zwei').spots[0])], ['Wert 16', 'Wert 4096', 'Byte 3 Bit 1 und Byte 4 Bit 4']);
+    eq('Fahrertür: nur AC ist belegt', stateAt('fenster-automatik', reading(0x42, '1K0959701P', '0000B4')), ['an', false]);
+    eq('Stelle in Worten', [place(byId('fenster-automatik').spots[0]), place(byId('tuerlicht').spots[0]), place(byId('nebelschluss-zwei').spots[0])], ['Wert 16', 'Wert 64', 'Byte 3 Bit 1 und Byte 4 Bit 4']);
 
     // Was sich ändern würde
     const change = (id, c) => look(byId(id), new Map([[c.number, c]])).parts.find((p) => p.number === c.number).change;
     eq('Änderung in Worten', [change('komfortblinken', pageAE).text, change('komfortblinken', pageAE).on, change('tuerlicht', doorLeft).text, change('nebelschluss-zwei', pageE).text],
       ['Es würde sich ändern: Byte 2 von 9E auf 9C. Alles andere bleibt gleich.', false, 'Die Codierung 0000180 würde zu 0000244.', 'Es würde sich ändern: Byte 3 von 07 auf 05, Byte 4 von 00 auf 10. Alles andere bleibt gleich.']);
-    eq('Nichts angeboten: Hupton einschalten und was hier nicht geht', [change('hupton-aus', reading(0x46, '1K0959433AK', '100008002400840400 4F01001000'.replace(' ', ''))), change('spiegel-anklappen', doorLeft)], [null, null]);
+    eq('Nichts angeboten: Hupton einschalten', change('hupton-aus', reading(0x46, '1K0959433AK', '100008002400840400 4F01001000'.replace(' ', ''))), null);
     const flawed = [];
     for (const f of LIST) {
       for (const c of [pageE, pageAE, GTI, GTI19, locked, doorLeft, doorRight]) {
@@ -261,7 +262,7 @@
       const states = () => Object.fromEntries([...box.querySelectorAll('.fn')].map((r) => [r.dataset.id, r.querySelector('.fn-state').textContent]));
       const marked = () => [...box.querySelectorAll('.fn')].filter((r) => /Ungeprüft/.test(r.querySelector('summary').textContent)).map((r) => r.dataset.id);
       view.draw();
-      eq('Ohne Auto: alle Funktionen, kein Zustand, kein Lesen', [Object.keys(states()).length, new Set(Object.values(states())).size, q('#coding-read').hidden, q('#coding-copy').hidden, q('.area-back').hidden], [34, 1, true, true, false]);
+      eq('Ohne Auto: alle Funktionen, kein Zustand, kein Lesen', [Object.keys(states()).length, new Set(Object.values(states())).size, q('#coding-read').hidden, q('#coding-copy').hidden, q('.area-back').hidden], [29, 1, true, true, false]);
       eq('Ohne Auto: ohne belegte Stelle als ungeprüft gekennzeichnet', marked(), LIST.filter((f) => !f.spots.some((s) => s.sure)).map((f) => f.id));
       check('Jede Funktion zeigt Risiko und Quelle', [...box.querySelectorAll('.fn')].every((r) => /Risiko(Gering|Mittel)/.test(r.textContent) && r.querySelector('a[href^="http"][rel~="noreferrer"]')));
 

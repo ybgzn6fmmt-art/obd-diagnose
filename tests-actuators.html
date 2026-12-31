@@ -41,7 +41,7 @@
   try {
     // ---------- Daten ----------
 
-    eq('Bereiche: genau die erlaubten, keiner aus der Verbotsliste', [AREAS.map((a) => a.number).sort(), AREAS.filter((a) => NEVER.includes(a.number)).length], [RULES.test.slice().sort(), 0]);
+    eq('Bereiche: genau die erlaubten ohne Radio, keiner aus der Verbotsliste', [AREAS.map((a) => a.number).sort(), AREAS.filter((a) => NEVER.includes(a.number)).length], [RULES.test.filter((n) => n !== 0x56).sort(), 0]);
     const parts = AREAS.flatMap((a) => a.parts.map((p) => ({ a, p })));
     eq('Jedes Bauteil: Beobachtung, Belegstand und Quelle', parts.filter(({ p }) => !p.look || !p.proof.text || (p.proof.text !== 'Ungeprüft' && !p.sources.length) || p.sources.some((s) => !/^https?:\/\/\S+$/.test(s.url))).map(({ p }) => p.name), []);
     eq('Nummern: richtig geschrieben und je Bereich nur einmal', parts.filter(({ a, p }) => p.codes.some((c) => !/^(\d{5}|P\d{4})$/.test(c) || a.parts.filter((x) => x.codes.includes(c)).length > 1)).map(({ p }) => p.name), []);
@@ -102,7 +102,7 @@
     const rows = () => [...box.querySelectorAll('.module li')].map((li) => [li.querySelector('b').textContent, li.querySelector('p').textContent]);
 
     view.draw();
-    eq('Ohne Auto: alle Bereiche, kein Start', [box.querySelectorAll('.area').length, /Nur zum Ansehen/.test(text()), !!find('Test vorbereiten')], [10, true, false]);
+    eq('Ohne Auto: alle Bereiche, kein Start', [box.querySelectorAll('.area').length, /Nur zum Ansehen/.test(text()), !!find('Test vorbereiten')], [9, true, false]);
     const flawed = [];
     for (const a of AREAS) {
       enter(a.number);
@@ -132,7 +132,7 @@
 
     for (const testSteps of [2, 1]) {
       car = await connect({ testSteps, running: true });
-      eq(`${testSteps} Schritte: gefundene Steuergeräte erkannt`, [...box.querySelectorAll('.act-found')].map((x) => x.parentNode.querySelector('b').textContent).join(), [1, 8, 9, 0x17, 0x46, 0x42, 0x52, 0x56, 0x76].map(VWDATA.moduleName).join());
+      eq(`${testSteps} Schritte: gefundene Steuergeräte erkannt`, [...box.querySelectorAll('.act-found')].map((x) => x.parentNode.querySelector('b').textContent).join(), [1, 8, 9, 0x17, 0x46, 0x42, 0x52, 0x76].map(VWDATA.moduleName).join());
       prepare(1);
       eq(`${testSteps} Schritte: ohne Bestätigung nichts gesendet`, [changing(car.sim), car.sim.opt.running, /Kühlerlüfter/.test(text()), /bestimmt die Reihenfolge/.test(text())], [0, true, true, true]);
       const seen = [];
@@ -256,7 +256,7 @@
     await run(1);
     view.draw();
     await idle();
-    eq('Neu verbunden mittendrin: beendet, Übersicht leer', [car.sim.busy, box.querySelectorAll('.area').length, !!find('Ergebnis kopieren'), car.sim.opt.running], [[], 10, false, true]);
+    eq('Neu verbunden mittendrin: beendet, Übersicht leer', [car.sim.busy, box.querySelectorAll('.area').length, !!find('Ergebnis kopieren'), car.sim.opt.running], [[], 9, false, true]);
 
     // ---------- Ablehnung ----------
 
@@ -271,7 +271,7 @@
     await run(1);
     eq('„Weiter“ abgelehnt: Bisheriges bleibt, kein Defekt, nichts läuft', [rows().length, /„Weiter“ abgelehnt.*nicht, dass etwas kaputt/.test(text()), car.sim.busy], [1, true, []]);
     car = await connect();
-    await run(0x56);
+    await run(0x52);
     eq('Steuergerät ohne Test: Absage statt Defekt', [/bietet das nicht an.*nicht, dass etwas kaputt/.test(text()), rows().length, car.sim.work], [true, 0, []]);
     press('Anderen Bereich wählen');
     await run(0x76);

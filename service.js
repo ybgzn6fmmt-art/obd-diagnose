@@ -21,7 +21,6 @@
   const LABEL = source('Beschreibung zum 2.0 TDI BKD/AZV', 'https://vwts.ru/forum/119809.html');
   const PRIMING = source('Ross-Tech, Kraftstoffpumpe', RT + 'Fuel_Pump_Basic_Settings_for_PD,_PPD,_and_CR_TDI_Engines');
   const DASHBOARD = source('Ross-Tech, Kombiinstrument Golf 5', RT + 'VW_Golf_(1K)_Instrument_Cluster');
-  const MANUAL = source('VW-Anleitung zum 1.9 TDI', 'https://www.slideshare.net/slideshow/4-cylinder-diesel-engine-19-l-engine/100313230');
 
   // ---------- Funktionen ----------
 
@@ -109,23 +108,6 @@
       sources: [source('GIGA', 'https://www.giga.de/artikel/volkswagen-golf-5-so-koennt-ihr-den-service-zuruecksetzen/'), source('ScegliAuto, erster Weg', 'https://www.scegliauto.com/en/video/volkswagen/tutorial/44956/'),
         source('ScegliAuto, anderer Weg', 'https://www.scegliauto.com/de/video/volkswagen/tutorial/156367/'), source('Reparaturbuch Golf 5', BOOK + 'main/service/tehnicheskoe-obsluzhivanie-obschie-svedeniya'),
         source('Handbuch Seat Altea', 'https://www.manualslib.com/manual/1148596/Seat-Altea.html?page=51')],
-    },
-    {
-      id: 'tausch', topic: GUIDE, name: 'Injektoren nach einem Tausch anlernen', text: 'Vermutlich nicht nötig.',
-      stepsTitle: 'Was nach dem Tausch zu tun ist',
-      steps: ['Das Spiel der Injektoren mechanisch einstellen. Das gehört in eine Werkstatt.', 'Die Kraftstoffpumpe mindestens dreimal laufen lassen.', 'Die Fehlercodes im Motor löschen.', 'Den Motor warm fahren und hier die Injektoren prüfen.'],
-      info: ['Unter den Prüfungen für deinen Motor BXF ist kein Anlernen von Injektoren. Beim 2.0 TDI mit 125 kW steht es in derselben Liste.', 'Eine Bestätigung von VW war nicht zu finden.'],
-      sources: [source('VIS4VAG, Prüfungen am BXF', VIS), source('VIS4VAG, Anlernen am 2.0 TDI', 'https://diagnostics.vis4vag.com/en/engines/diesel/2-0-125kw-tdi-pd-bmn-bmr-buy-buz/adaptation-of-injection-valve-after-replacement'), MANUAL],
-    },
-    {
-      id: 'bremse', topic: GUIDE, name: 'Hintere Bremse', text: 'Zurückstellen ist nicht nötig.', sure: true,
-      info: ['Dein Golf hat keine elektrische Handbremse. Nach dem Wechsel der Beläge muss deshalb nichts zurückgestellt werden.', 'Der Kolben hinten wird mit einem Rückstellwerkzeug zurückgedreht.', 'Bist du unsicher, lass die Bremse in einer Werkstatt machen.'],
-      sources: [source('Ross-Tech, Autos mit elektrischer Handbremse', RT + 'Working_on_the_Electro-Mechanical_Parking_Brake_(EPB)')],
-    },
-    {
-      id: 'filter', topic: GUIDE, name: 'Partikelfilter', text: 'Ab Werk vermutlich keiner eingebaut.', sure: true,
-      info: ['Die Anleitung von VW führt deinen Motor BXF ohne Partikelfilter. Mit Filter heißt er BXJ.', 'Ein Teilehändler führt trotzdem einen Filter für den BXF. Das könnte eine Nachrüstung sein.', 'Sicher zeigen es die Fahrzeugpapiere und ein Blick auf den Auspuff.'],
-      sources: [MANUAL, source('Teilehändler', 'https://www.der-ersatzteile-profi.de/artikel/russpartikelfilter-a4945538')],
     },
   ].map((f) => ({ changes: false, sure: false, needs: [], steps: [], stepsTitle: 'So geht es', unknown: '', ...f }));
 

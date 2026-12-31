@@ -185,6 +185,50 @@
     ble.close();
   }
 
+  // Dienste wie beim echten OBDLink CX am 31.12.2026: Firmware-Update und Gerätedaten stehen vor dem OBD-Kanal.
+  // from: Erst ab dieser Verbindung gibt es den OBD-Kanal. Liefert, welche fremden Dienste etwas abbekommen haben.
+  const SUOTA = ['8082CAA8-41A6-4021-91C6-56F9B954CC34', '724249F0-5EC3-4B5F-8804-42345AF08651', '9D84B9A3-000C-49D8-9183-855B673FDA31', '457871E8-D516-4CA1-9116-57D0B17B9CB2'];
+  const withServices = async (channel, foreign, { from = 1, ...options } = {}) => {
+    const b = fakeBluetooth(true, { name: 'OBDLink CX', ...options });
+    const device = await b.requestDevice({ optionalServices: [] });
+    const connect = device.gatt.connect;
+    const touched = [];
+    let connects = 0;
+    device.gatt.connect = async () => {
+      const server = await connect();
+      const [service] = await server.getPrimaryServices();
+      const now = ++connects >= from;
+      const others = foreign.map(([uuid, ids]) => ({ uuid, getCharacteristics: async () => [
+        Object.assign(new EventTarget(), { uuid: '5F78DF94-798C-46F5-990A-B3EB6A065C88', properties: { notify: true }, startNotifications: async () => { touched.push(uuid); } }),
+        ...ids.map((id) => ({ uuid: id, properties: { write: true }, writeValue: async () => { touched.push(id); } })),
+      ] }));
+      return { getPrimaryServices: async () => [...others, ...(now && channel ? [{ uuid: channel, getCharacteristics: service.getCharacteristics }] : [])] };
+    };
+    useBluetooth(b);
+    const result = await OBD.connectBle(() => {}, { pause: 5 }).then(async (t) => {
+      const ble = new Elm(t);
+      await ble.init();
+      const codes = await ble.dtcs(3);
+      ble.close();
+      return codes;
+    }, (e) => e.message);
+    return [result, touched];
+  };
+  const REAL = [['FEF5', SUOTA], ['180A', ['2A29']]];
+  const CODES = ['P0299', 'P0171'];
+  for (const channel of ['FFF0', 'fff0', '0xFFF0', '0000FFF0', OBD.SERVICES[0], '18F0']) {
+    eq(`OBD-Kanal ${channel}: gefunden, Firmware-Update und Gerätedaten unberührt`, await withServices(channel, REAL), [CODES, []]);
+  }
+  eq('Im Protokoll steht, was übersprungen wurde', ['FEF5', '180A'].map((s) => OBD.bleLog.filter((l) => l.includes(`Dienst ${s}: übersprungen`)).length), [1, 1]);
+  eq('Kurz benannter OBD-Kanal kommt vor unbekannten Diensten', await withServices('FFF0', [['ABCD', ['ABCE']], ['1234abcd-0000-4000-8000-000000000000', ['ABCF']]]), [CODES, []]);
+  eq('Unbekannter Dienst als Notlösung, Firmware-Update trotzdem unberührt', await withServices('ABCD', REAL), [CODES, []]);
+  eq('Firmware-Update in einem anderen Dienst unberührt', await withServices('ABCD', SUOTA.map((id) => ['1234', [id]])), [CODES, []]);
+  eq('Volle Schreibweise von FEF5 und 1800 unberührt', await withServices('FFF0', [['0000FEF5-0000-1000-8000-00805F9B34FB', ['ABCE']], ['00001800-0000-1000-8000-00805f9b34fb', ['ABCE']]]), [CODES, []]);
+  eq('Kopplung mit den Diensten des OBDLink CX', await withServices('FFF0', REAL, { locked: 4 }), [CODES, []]);
+  eq('OBDLink zeigt den OBD-Kanal erst später: weiter versucht', await withServices('FFF0', REAL, { from: 3 }), [CODES, []]);
+  eq('OBDLink zeigt den OBD-Kanal nie', await withServices(null, REAL).then(([text, touched]) => [/^Der Adapter hat die Verbindung nicht freigegeben/.test(text), touched]), [true, []]);
+  eq('Anderes Gerät ohne OBD-Kanal', await withServices(null, REAL, { name: 'Uhr' }), ['„Uhr“ hat keinen bekannten OBD-Kanal. War es der richtige Eintrag in der Liste?', []]);
+
   const refuse = async (reason) => {
     useBluetooth({ requestDevice: async () => { throw reason; } });
     return OBD.connectBle(() => {}).catch((e) => [e.message, e.noDevice]);

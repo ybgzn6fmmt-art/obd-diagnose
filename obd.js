@@ -511,6 +511,28 @@
     '6e400001-b5a3-f393-e0a9-e50e24dcca9e',
   ];
 
+  // Bluefy nennt genormte Kennungen kurz, zum Beispiel „FFF0“. Zum Vergleichen immer die volle Schreibweise.
+  function fullUuid(uuid) {
+    const text = String(uuid).toLowerCase();
+    const short = /^(?:0x)?([0-9a-f]{4}|[0-9a-f]{8})$/.exec(text);
+    return short ? short[1].padStart(8, '0') + '-0000-1000-8000-00805f9b34fb' : text;
+  }
+
+  // Über diesen Dienst bekommt der Chip im OBDLink CX neue Firmware (SUOTA von Dialog). Dorthin darf nie etwas gehen.
+  // Seine Merkmale zum Schreiben stehen so im Protokoll vom 31.12.2026.
+  const UPDATE_SERVICE = fullUuid('fef5');
+  const UPDATE_CHARS = [
+    '8082caa8-41a6-4021-91c6-56f9b954cc34',
+    '724249f0-5ec3-4b5f-8804-42345af08651',
+    '9d84b9a3-000c-49d8-9183-855b673fda31',
+    '457871e8-d516-4ca1-9116-57d0b17b9cb2',
+  ];
+  // Dazu die genormten Dienste 1800 bis 18FF wie Gerätename und Batterie, außer sie stehen oben als OBD-Kanal.
+  const untouchable = (uuid) => {
+    const full = fullUuid(uuid);
+    return full === UPDATE_SERVICE || (/^000018..-0000-1000-8000-00805f9b34fb$/.test(full) && !SERVICES.includes(full));
+  };
+
   class BleTransport {
     constructor(device, input, output) {
       this.device = device;
@@ -611,15 +633,21 @@
       refused = true;
       locked = locked || /auth|encr|pair|kopp/i.test(text);
     };
+    for (const s of services) if (untouchable(s.uuid)) note(`Dienst ${s.uuid}: übersprungen, kein OBD-Kanal`);
+    const usable = services.filter((s) => !untouchable(s.uuid));
     // Bekannte OBD-Kanäle zuerst, damit kein fremder Dienst des Adapters Befehle abbekommt.
-    const rank = (s) => { const i = SERVICES.indexOf(String(s.uuid).toLowerCase()); return i < 0 ? SERVICES.length : i; };
-    for (const service of [...services].sort((a, b) => rank(a) - rank(b))) {
+    const rank = (s) => { const i = SERVICES.indexOf(fullUuid(s.uuid)); return i < 0 ? SERVICES.length : i; };
+    for (const service of usable.sort((a, b) => rank(a) - rank(b))) {
       let chars;
       try {
         chars = await within(service.getCharacteristics(), limit, LATE);
       } catch (e) {
         if (!device.gatt.connected || errorText(e) === LATE) throw e;
         note(`Dienst ${service.uuid || '?'} nicht lesbar: ${errorText(e)}`);
+        continue;
+      }
+      if (chars.some((c) => UPDATE_CHARS.includes(fullUuid(c.uuid)))) {
+        note(`Dienst ${service.uuid || '?'}: übersprungen, nimmt neue Firmware an`);
         continue;
       }
       const inputs = chars.filter((c) => c.properties.notify || c.properties.indicate);
@@ -644,7 +672,7 @@
         }
       }
     }
-    return { refused, locked, empty: !services.length };
+    return { refused, locked, empty: !usable.length };
   }
 
   // chosen wird gerufen, sobald in der Liste ein Gerät ausgewählt ist.

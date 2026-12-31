@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="de">
+<meta charset="utf-8">
+<title>OBD Diagnose: Tests nach dem Protokoll vom echten Golf</title>
+<pre id="out">Läuft …</pre>
+<script src="obd.js"></script>
+<script src="vw.js"></script>
+<script src="vwsim.js"></script>
+<script>
+// Der Simulator verhält sich hier wie der Golf 5 am 31.12.2026 mit dem OBDLink CX: späte Antworten, Rückfragen der
+// Steuergeräte mitten im Lesen, Teilgeräte mit eigener Nachricht, „noch nicht bereit“ und eine eigene Kennung je Gerät.
+(async () => {
+  const { Elm } = OBD;
+  const { VwBus, parseCodes } = VW;
+  const lines = []; let failed = 0;
+  const show = () => { document.getElementById('out').textContent = lines.join('\n'); };
+  const check = (name, ok, detail) => { if (!ok) failed++; lines.push((ok ? 'ok      ' : 'FEHLER  ') + name + (ok || detail == null ? '' : ': ' + detail)); show(); };
+  const eq = (name, got, want) => check(name, JSON.stringify(got) === JSON.stringify(want), `${JSON.stringify(got)} statt ${JSON.stringify(want)}`);
+  const ENGINE = { number: 0x01, address: 0x01 };
+  const LOCKED = [0x03, 0x05]; // Busadressen von Bremsen und Airbag
+
+  const sims = [];
+  const open = async (options, change) => {
+    const sim = new GolfSim({ virtual: true, stn: true, golf: true, pending: [], ...options });
+    sims.push(sim);
+    if (change) change(sim);
+    const elm = new Elm(sim);
+    elm.timeScale = 0.03;
+    await elm.reset();
+    const bus = new VwBus(elm, sim.clock);
+    await bus.start();
+    return { sim, elm, bus };
+  };
+  const readAll = async ({ sim, bus }) => {
+    const out = { right: [], wrong: [], unread: [], blocked: [] };
+    for (const m of await bus.modules()) {
+      const real = sim.modules.find((x) => x.addr === m.address);
+      if (!real) continue;
+      const res = await bus.readModule(m);
+      const same = res.codes && JSON.stringify(res.codes.map((c) => [c.code, c.status])) === JSON.stringify(real.dtcs) && (real.noIdent || res.part === real.part);
+      out[res.blocked ? 'blocked' : !res.codes ? 'unread' : same ? 'right' : 'wrong'].push(m.number.toString(16).padStart(2, '0'));
+    }
+    return out;
+  };
+  const ALL = ['01', '08', '09', '17', '19', '42', '44', '46', '52', '56'];
+
+  try {
+    let car = await open();
+    const from = car.sim.virtualNow;
+    const all = await readAll(car);
+    eq('Alles gelesen, Bremsen und Airbag nicht angesprochen', all, { right: ALL, wrong: [], unread: [], blocked: ['03', '15'] });
+    check(`Dauer ${Math.round((car.sim.virtualNow - from) / 1000)} s`, car.sim.virtualNow - from < 40000, `${Math.round((car.sim.virtualNow - from) / 1000)} s`);
+    eq('Alle Kanäle ordentlich geschlossen', [car.sim.stats.unclosed, car.sim.stats.closedByModule, car.sim.stats.idleClosed], [0, 0, 0]);
+
+    for (const options of [...[5, 10, 15, 20, 25, 30, 35, 40, 44].map((latency) => ({ latency })), { openEnd: true }, { pingFirst: true }, { pingFirst: true, latency: 44 }, { many: true }, { pending: [0x17, 0x46, 0x09] }, { gatewayList: false }]) {
+      car = await open(options);
+      const n = await readAll(car).catch((e) => ({ right: [], error: e.message }));
+      check(`Alles gelesen mit ${JSON.stringify(options)}`, options.gatewayList === false ? n.right.length === ALL.length || (n.error || '').includes('null') : JSON.stringify(n.right) === JSON.stringify(ALL), JSON.stringify(n));
+    }
+
+    // Wie lange ein Steuergerät für seine Antwort braucht, darf keine Rolle spielen.
+    const slow = [];
+    for (let think = 20; think <= 1500; think += 40) {
+      for (const latency of [15, 28, 40]) {
+        car = await open({ latency }, (sim) => { sim.modules.find((m) => m.number === 0x17).think = think; });
+        const res = await car.bus.readModule({ number: 0x17, address: 0x07 });
+        if (!res.codes || res.codes.length !== 1 || res.part !== '1K0DEMO920AF') slow.push(`${think}/${latency}: ${res.error}`);
+      }
+    }
+    eq('Kombiinstrument antwortet nach 20 bis 1500 ms: immer gelesen', slow, []);
+
+    let right = 0; let wrong = 0; let lost = 0;
+    for (let seed = 1; seed <= 10; seed++) {
+      const n = await open({ drop: 0.02, seed }).then(readAll).catch(() => null);
+      if (n) { right += n.right.length; wrong += n.wrong.length; lost += n.unread.length; }
+    }
+    check(`Störungen auf dem Bus: nie falsche Daten (${right} richtig, ${lost} nicht lesbar)`, !wrong && right / (right + lost) > 0.9, `${wrong} falsch, ${right} richtig, ${lost} nicht lesbar`);
+
+    // Messwerte: Rückfragen des Motors dürfen den Kanal nicht mehr kosten.
+    for (const [latency, pingFirst] of [[10], [20], [30], [40], [10, true], [30, true], [40, true]]) {
+      car = await open({ latency, pingFirst });
+      const start = car.sim.virtualNow;
+      for (let i = 0; i < 150; i++) await car.bus.readBlock(ENGINE, 11);
+      const setups = car.sim.touched.filter((a) => a === 0x01).length;
+      check(`150 Messwerte auf einem Kanal, ${latency} ms${pingFirst ? ', Rückfrage vor jeder Antwort' : ''}, ${Math.round((car.sim.virtualNow - start) / 150)} ms je Block`, setups === 1, `${setups} Verbindungen`);
+      await car.bus.release();
+    }
+
+    // Eigenheiten einzelner Steuergeräte und Adapter
+    const change = (numbers, fn) => (sim) => { for (const m of sim.modules) if (numbers.includes(m.number)) { const rx = m.receive.bind(m); m.receive = (d) => fn(m, rx, d); } };
+    for (const [name, options, edit] of [
+      ['Adapter ohne eigene Hörzeit je Nachricht: nichts Falsches', { refuse: /T:/ }],
+      // Am echten Auto hielten sich alle daran, das ist nur Vorsorge.
+      ['Steuergeräte ohne Einzelbestätigung', {}, change([0x01, 0x44], (m, rx, d) => rx(d[0] === 0xa0 ? [0xa0, 15, ...d.slice(2)] : d))],
+      ['Langsames Steuergerät ohne Einzelbestätigung: vielleicht nicht lesbar, aber nichts Falsches', { mayFail: true }, change([0x17], (m, rx, d) => rx(d[0] === 0xa0 ? [0xa0, 15, ...d.slice(2)] : d))],
+      ['Steuergerät verschluckt jede zweite Anfrage', {}, change([0x44], (m, rx, d) => { if (d[0] >> 4 !== 1 || (m.swallow = !m.swallow) === false) rx(d); })],
+      ['Verlorene Nachrichten beim langsamen Kombiinstrument', { drop: 0.04, seed: 3 }],
+    ]) {
+      car = await open(options, edit);
+      const n = await readAll(car).catch((e) => ({ wrong: [], error: e.message }));
+      check(name, options.refuse || options.drop || options.mayFail ? !n.wrong.length && !n.error : JSON.stringify(n.right) === JSON.stringify(ALL), JSON.stringify(n));
+    }
+    // Wie das ABS am 31.12.2026 während der Fahrt: Verbindung angenommen und gleich wieder beendet.
+    car = await open({}, change([0x44], (m, rx, d) => { rx(d); if (d[0] === 0xa0) m._after(30, () => m._close(true)); }));
+    const began = car.sim.virtualNow;
+    const ended = await car.bus.readModule({ number: 0x44, address: 0x09 });
+    check('Steuergerät beendet die Verbindung sofort: schnell erkannt', !ended.codes && /gleich wieder/.test(ended.error) && car.sim.virtualNow - began < 3000, `${ended.error}, ${Math.round(car.sim.virtualNow - began)} ms`);
+    // Nennt das Gateway die Bremsen unter einer anderen Adresse, bleibt auch die unberührt.
+    car = await open({}, (sim) => { sim.modules.find((m) => m.number === 0x03).addr = 0x28; });
+    await readAll(car);
+    eq('Bremsen unter anderer Adresse: auch gesperrt', [car.sim.touched.includes(0x28), await car.bus._open(0x28).then(() => 'offen', (e) => /nicht an/.test(e.message))], [false, true]);
+
+    // ---------- Sperre für Bremsen und Airbag ----------
+
+    car = await open();
+    const list = await car.bus.modules();
+    eq('In der Liste als gesperrt markiert', list.filter((m) => m.blocked).map((m) => m.number), [0x03, 0x15]);
+    eq('Status vom Gateway: 1 ohne, 5 mit Fehler', list.filter((m) => [0x03, 0x15, 0x01].includes(m.number)).map((m) => m.status), [5, 1, 5]);
+    const before = car.sim.frames.length;
+    const caught = [];
+    for (const m of [{ number: 0x03, address: 0x03 }, { number: 0x15, address: 0x05 }, { number: null, address: 0x03 }, { number: 0x03, address: 0x44 }]) {
+      caught.push((await car.bus.readModule(m)).blocked, await car.bus.readBlock(m, 1).then(() => 'gelesen', (e) => /nicht an/.test(e.message)));
+    }
+    eq('Auslesen und Messwerte abgelehnt', caught, Array(8).fill(true));
+    eq('Auch der innerste Weg ist zu', await Promise.all(LOCKED.map((a) => car.bus._open(a).then(() => 'offen', (e) => /nicht an/.test(e.message)))), [true, true]);
+    eq('Dabei nichts gesendet', car.sim.frames.length, before);
+
+    // ---------- Fehlerliste aus mehreren Nachrichten ----------
+
+    const codes = (first, ...more) => { const d = parseCodes(Object.assign(first, { more })); return d && d.map((c) => [c.code, c.status]); };
+    eq('Komfortsystem: 58 00, 58', codes([0], []), []);
+    eq('Bordnetz: 58 01, 58 und nichts weiter ist unvollständig', codes([1], []), null);
+    eq('Anzahl und Codes getrennt', codes([1], [], [0x03, 0xaf, 0x6c]), [[943, 0x6c]]);
+    eq('Anzahl vorweg, dann ganze Liste', codes([1], [], [1, 0x03, 0xaf, 0x6c]), [[943, 0x6c]]);
+    eq('Jede Nachricht mit eigener Liste', codes([1, 0x03, 0xaf, 0x6c], [0]), [[943, 0x6c]]);
+    eq('Zu wenige Codes', codes([2], [0x03, 0xaf, 0x6c]), null);
+
+    eq('In keinem Test Bremsen oder Airbag berührt', sims.filter((s) => s.touched.some((a) => LOCKED.includes(a))).length, 0);
+    eq('Nichts Veränderndes gesendet', sims.filter((s) => s.forbidden.length).length, 0);
+  } catch (e) {
+    check('Tests abgebrochen', false, e.stack || e.message);
+  }
+  lines.push('', failed ? `${failed} FEHLGESCHLAGEN` : 'Alle Tests bestanden');
+  show();
+})();
+</script>
+</html>

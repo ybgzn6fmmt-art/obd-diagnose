@@ -32,8 +32,6 @@
   const COMFORT_UNIT = source('Werkstatthandbuch Golf 5, Komfortsystem', GOLF + 'vehicle_electrics/electrical_system/wiring/control_units/convenience_system_central_control_unitj393/');
   const WINDOW = source('meinGolf.de, Fenster fährt verkehrt herum', 'https://www.meingolf.de/thread/221128-t%C3%BCrsteuerger%C3%A4t-vom-passat-3c-fensterheber-richtung-verdreht/');
   const DOOR = source('Fabucar, Golf 5 1.9 TDI', 'https://app.fabucar.de/beitraege/ae2584f1-f6f4-46ba-936e-3a985f447484/trsteuergert-identifizieren-vw-golf-5-1k1-19-tdi--vw-golf-v-');
-  const RADIO = source('Dieselschrauber, Golf 5 mit RCD 300', 'https://community.dieselschrauber.org/viewtopic.php?t=6961');
-  const TOUAREG = source('Touareg-Freunde, Touareg 2007', 'https://www.touareg-freunde.de/forum/thread/26136-dynaudio-soundsytem-10-kanal-tieftonlautsprecherlautsprecher-defekt/');
   const TRAILER = source('vwtourande.com, Touran ab 2010', 'https://www.vwtourande.com/stellglieddiagnose_steuerger_auml_t_f_uuml_r_anh_auml_ngererkennung_j345_-1650.html');
   const PARKING = source('Werkstatthandbuch Golf 5, Einparkhilfe', GOLF + 'vehicle_electrics/electrical_system/lights_lamps_switches_outside/parking_aid/final_control_diagnosis/');
   const PASSAT_PARKING = source('Schaltplan Passat B6', 'https://passatworld.ru/othr/bz/b6ds/b6_94-11.pdf');
@@ -73,7 +71,6 @@
   ];
 
   const CLIMATE_PARTS = [
-    flap('Temperaturklappe V68', ['01271'], 'Nur mit einfacher Klimaanlage (Climatic)'),
     flap('Temperaturklappe links V158', ['01809'], CLIMATRONIC),
     flap('Temperaturklappe rechts V159', ['01810'], CLIMATRONIC),
     flap('Umluftklappe V113', ['00716']),
@@ -133,7 +130,6 @@
     part('Spiegelglas verstellen', golf, 'Das Glas bewegt sich und summt.', [DOOR], { care: 'Finger weg vom Glas.' }),
     part('Türschloss', golf, 'Das Schloss klackt.', [DOOR], { codes: left ? [] : ['01553'], care: 'Die Tür kann zugehen. Behalte den Schlüssel in der Hand.' }),
     part('Spiegelheizung', open, 'Das Glas wird langsam warm.', [], { codes: ['00920', left ? '00943' : '00944'] }),
-    part('Spiegel anklappen', open, 'Der Spiegel klappt an.', [], { needs: 'Anklappbare Spiegel', care: 'Finger weg vom Spiegel.' }),
     part('Licht in der Tür', open, 'Eine Lampe in der Tür leuchtet.', [], { codes: left ? ['00120'] : [] }),
   ];
 
@@ -186,12 +182,6 @@
     },
     door(0x42, true),
     door(0x52, false),
-    {
-      number: 0x56, about: 'Lautsprecher einzeln', before: ['Das Radio ist ab Werk eingebaut.'],
-      warnings: ['Beende den Test mit „Stopp“ oder lass ihn bis zum Ende laufen. Beim Radio RCD 300 ließ sich nach einem abgebrochenen Test die Lautstärke nicht mehr ändern. Ein neuer Test bis zum Ende hat geholfen.'],
-      watch: 'Zieh den Adapter nicht ab, solange der Test läuft.',
-      parts: [part('Lautsprecher', related('Touareg 2007'), 'Ein leiser Brummton, ein Lautsprecher nach dem anderen.', [RADIO, TOUAREG], { codes: ['00852', '00870', '00871'], note: 'Dass das Radio RCD 300 im Golf 5 einen Test hat, ist belegt. Die einzelnen Lautsprecher nur beim Touareg.' })],
-    },
     {
       number: 0x69, about: 'Lampen am Anhänger', before: ['An der Steckdose hängt ein Anhänger oder ein Prüfgerät mit mindestens 5 Watt. LED-Lampen reichen vermutlich nicht.'],
       warnings: ['Lehnt das Steuergerät eine Lampe ab, heißt das nicht, dass sie kaputt ist.'],

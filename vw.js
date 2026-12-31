@@ -11,7 +11,14 @@
   const PARAMS = [0xa0, 0x0f, 0x8a, 0xff, 0x4a, 0xff];
   const PARAMS_ANSWER = [0xa1, 0x0f, 0x8a, 0xff, 0x4a, 0xff];
   const WAIT = '0C'; // Hörfenster des Adapters, 12 x 4 ms. Länger, und die Bestätigung käme zu spät.
-  const FRAME_TIMEOUT = 2500; // eine gesunde Antwort braucht weit unter einer Sekunde
+  // Der OBDLink hört auf, sobald genug Nachrichten da sind. Er darf deshalb lange zuhören, ohne dass die Bestätigung
+  // zu spät kommt. Am echten Golf (31.12.2026) antwortete das Kombiinstrument erst nach rund 400 ms, und mit kurzen
+  // Hörfenstern fiel die Antwort in eine Pause. SHORT und SETUP_WAIT sind ms.
+  const LONG_WAIT = 'C8';
+  const SHORT = 50; // wenn unklar ist, wie viele Nachrichten kommen
+  const LAST = 20;  // nach der letzten Bestätigung, wenn nichts mehr kommen muss
+  const SETUP_WAIT = 100;
+  const FRAME_TIMEOUT = 2500; // muss über zwei langen Hörfenstern liegen
   const POLLS = 40;
   // Unbestätigte Nachrichten kommen im Abstand von 100 ms dreimal. Bei 150 ms zwischen zwei Nachfragen
   // liegt mindestens eine davon in einem Hörfenster, bei 100 ms könnten alle drei in die Pausen fallen.
@@ -40,7 +47,13 @@
   ];
   const waysFor = (elm) => (elm.chip ? STN_WAYS : WAYS);
 
+  // Bremsen (ABS und ESP) und Airbag spricht die App nie an, auch nicht zum Lesen. Am echten Golf blinkten danach
+  // ABS und ESP im Kombiinstrument, bis die Zündung aus und wieder an war. Die Sperre sitzt in _open(), dem einzigen Weg zu einem Steuergerät.
+  const LOCKED = [{ number: 0x03, address: 0x03 }, { number: 0x15, address: 0x05 }];
+  const LOCKED_TEXT = 'Bremsen und Airbag spricht die App nicht an. Sonst können ABS und ESP im Kombiinstrument blinken, bis die Zündung aus und wieder an war.';
+
   const hex = (bytes) => bytes.map((b) => b.toString(16).toUpperCase().padStart(2, '0')).join('');
+  const isData = (f) => f.data[0] >> 4 < 4;
   const setup = (address) => [address, 0xc0, 0x00, 0x10, 0x00, 0x03, 0x01];
 
   function isRead(p) {
@@ -82,19 +95,38 @@
     return { part: text(d.slice(0, 12)), component: text(d.slice(26)) };
   }
 
+  // d.more: weitere Nachrichten zu derselben Anfrage. Wie die Fehler darauf verteilt sind, ist nicht beschrieben.
+  // Deshalb gilt eine Aufteilung nur, wenn Anzahl und Länge genau aufgehen und keine andere etwas anderes ergibt.
   function parseCodes(d) {
-    const codes = [];
-    for (let i = 1; i + 2 < d.length && codes.length < d[0]; i += 3) codes.push({ code: d[i] * 256 + d[i + 1], status: d[i + 2] });
-    return codes.length === d[0] ? codes : null;
+    const read = (b) => {
+      const codes = [];
+      for (let i = 0; i + 2 < b.length; i += 3) codes.push({ code: b[i] * 256 + b[i + 1], status: b[i + 2] });
+      return codes;
+    };
+    const more = (d.more || []).filter((m) => m.length);
+    if (!more.length) {
+      const codes = read(d.slice(1)).slice(0, d[0]);
+      return codes.length === d[0] ? codes : null;
+    }
+    const own = (list) => (list.every((m) => m.length === 1 + 3 * m[0]) ? list.flatMap((m) => read(m.slice(1))) : null);
+    const joined = d.slice(1).concat(...more);
+    const listed = d.length === 1 ? own(more) : null;
+    const fits = [
+      own([d, ...more]), // jede Nachricht mit eigener Anzahl
+      joined.length === 3 * d[0] ? read(joined) : null, // Anzahl nur in der ersten
+      listed && listed.length === d[0] ? listed : null, // erst nur die Anzahl, dann die ganze Liste
+    ].filter(Boolean);
+    return fits.length && fits.every((f) => JSON.stringify(f) === JSON.stringify(fits[0])) ? fits[0] : null;
   }
 
   // Liste des Gateways: Längenbyte (zählt sich mit), dann je vier Byte Nummer, Adresse, unbekannt, Status.
+  // Status am echten Golf: 01 ohne, 05 mit gespeicherten Fehlern. Das stimmte bei allen zehn gelesenen Geräten.
   function parseModuleList(d) {
     const list = d.slice(1, d[0]);
     const found = [];
     for (let i = 0; i + 3 < list.length; i += 4) {
       const [number, address, , status] = list.slice(i, i + 4);
-      if (status && address !== 0x13 && number) found.push({ number, address }); // 0x13: Platzhalter, kein Gerät
+      if (status && address !== 0x13 && number) found.push({ number, address, status }); // 0x13: Platzhalter, kein Gerät
     }
     return found;
   }
@@ -114,7 +146,11 @@
       this.countRefused = false; // Adapter lehnt den Antwortzähler mit "?" ab
       this.dirty = false; // Adapter war hängen geblieben oder anders eingestellt, erst zurücksetzen
       this.careful = new Set(); // Adressen, bei denen schon Teile verloren gingen
-      this.bursts = false; // Steuergerät schickt trotz Bitte um Einzelbestätigung mehrere am Stück
+      this.bursts = new Set(); // Adressen, die trotz Bitte um Einzelbestätigung mehrere am Stück schicken
+      this.patient = false; // OBDLink: lange zuhören, siehe LONG_WAIT
+      this.timeRefused = false; // Adapter lehnt eine eigene Hörzeit je Nachricht mit "?" ab
+      this.sizes = new Map(); // Messwerte: aus wie vielen Nachrichten die Antwort auf eine Anfrage besteht
+      this.locked = new Set(LOCKED.map((m) => m.address));
       this.queue = Promise.resolve();
     }
 
@@ -153,6 +189,7 @@
       this.dirty = false;
       this.way = way;
       this.useCount = way.count && !this.countRefused;
+      this.patient = !!way.raw && this.useCount && !this.timeRefused;
       this.header = this.filter = null;
       this.ahead = false;
       if (way.raw) {
@@ -172,7 +209,7 @@
       // Ohne diesen Befehl würde er mitten in die Antwort hinein selbst etwas senden.
       await this._at('ATCFC0');
       await this._at('ATAT0');
-      await this._at('ATST' + WAIT);
+      await this._at('ATST' + (this.patient ? LONG_WAIT : WAIT));
       // Ein weiter Filter spart den Filterwechsel zwischen Aufbau und Kanal, also Bluetooth-Zeit.
       this.wide = !way.own && this.useCount && (await this._at('ATCF200')) && (await this._at('ATCM600'));
       // STN-Chips prüfen zusätzlich einen eigenen Durchlassfilter. Der Befehl heißt je nach Firmware anders.
@@ -194,8 +231,16 @@
       return true;
     }
 
-    async _raw(id, bytes, count) {
-      const direct = this.ahead && id === SETUP_ID;
+    async _impatient() {
+      this.patient = false;
+      this.timeRefused = true;
+      await this._command('ATST' + WAIT);
+    }
+
+    // count: Nach so vielen Nachrichten hört der Adapter auf. time: eigene Hörzeit in ms, gilt nur mit patient.
+    async _raw(id, bytes, count, time) {
+      const timed = this.patient && !!time;
+      const direct = timed || (this.ahead && id === SETUP_ID);
       if (!direct && this.header !== id) {
         await this._command('ATSH' + id.toString(16).toUpperCase());
         this.header = id;
@@ -210,9 +255,13 @@
       this.sentAt = this.clock.now();
       const limit = count && this.useCount ? count : '';
       const reply = await this._command(direct
-        ? `STPXH:${id.toString(16).toUpperCase()},D:${hex(bytes)}${limit && ',R:' + limit}`
+        ? `STPX${this.header === id ? '' : `H:${id.toString(16).toUpperCase()},`}D:${hex(bytes)}${timed ? ',T:' + time : ''}${limit && ',R:' + limit}`
         : hex(bytes) + limit, FRAME_TIMEOUT);
       if (reply.includes('?')) {
+        if (timed) {
+          await this._impatient();
+          return this._raw(id, bytes, count);
+        }
         if (direct) {
           this.ahead = false;
           return this._raw(id, bytes, count);
@@ -220,6 +269,7 @@
         if (count && this.useCount) {
           this.useCount = false;
           this.countRefused = true;
+          if (this.patient) await this._impatient();
           return this._raw(id, bytes);
         }
         throw new ChannelError('Der Adapter versteht einen nötigen Befehl nicht.', 'adapter');
@@ -235,13 +285,16 @@
 
     // ---------- Kanal ----------
 
-    async _open(address, tries = 3) {
+    // quick: Das Steuergerät darf seine Antwort am Stück schicken. Am echten Golf lief der Motor so lange fehlerfrei
+    // und um ein Drittel schneller, für lange und späte Antworten ist die Einzelbestätigung sicherer.
+    async _open(address, tries = 3, quick = false) {
+      if (this.locked.has(address)) throw new Error(LOCKED_TEXT);
       if (this.channel && this.channel.address === address) return;
       await this._close();
       if (this.dirty) await this._configure(this.way);
       let slow = false;
       for (let i = 0; i < tries; i++) {
-        const answer = (await this._raw(SETUP_ID, setup(address), 1))[0];
+        const answer = (await this._raw(SETUP_ID, setup(address), 1, SETUP_WAIT))[0];
         let tx = USUAL_TX;
         if (this.useCount) {
           if (!answer || answer.data.length < 7) continue;
@@ -252,15 +305,16 @@
         }
         // Das Gerät wiederholt seine Antwort nur rund 200 ms lang, bis dahin muss A0 da sein.
         // Das zweite Byte sagt, nach wie vielen Nachrichten es auf unsere Bestätigung warten soll.
-        const careful = this.careful.has(address);
-        const params = await this._raw(tx, careful ? [0xa0, 1, ...PARAMS.slice(2)] : PARAMS);
-        if (params.some((f) => f.data[0] === 0xa1)) {
+        const careful = (this.patient && !quick) || this.careful.has(address);
+        const params = (await this._raw(tx, careful ? [0xa0, 1, ...PARAMS.slice(2)] : PARAMS, 0, SHORT)).map((f) => f.data[0]);
+        if (params.includes(0xa1)) {
+          if (params.lastIndexOf(0xa8) > params.indexOf(0xa1)) throw new ChannelError('Das Steuergerät beendet die Verbindung gleich wieder.');
           // single: Jede Nachricht wird einzeln bestätigt. Der Adapter muss dann nicht auf weitere warten.
-          this.channel = { address, tx, send: 0, receive: 0, session: false, single: careful && !this.bursts };
+          this.channel = { address, tx, send: 0, receive: 0, session: false, early: [], single: careful && !this.bursts.has(address) };
           return;
         }
         slow = this.useCount;
-        await this._raw(tx, [0xa8]);
+        await this._hangUp(tx);
       }
       throw slow
         ? new ChannelError('Der Verbindungsaufbau hat zu lange gedauert.', 'slow')
@@ -271,16 +325,29 @@
       const c = this.channel;
       this.channel = null;
       // Nach einer langen Pause ist der Kanal längst zu, und der Adapter wäre dafür nicht mehr eingestellt.
-      if (c && !this.elm.closed && !this.elm.napping()) await this._raw(c.tx, [0xa8]).catch(() => {});
+      if (c && !this.elm.closed && !this.elm.napping()) await this._hangUp(c.tx).catch(() => {});
     }
 
-    // Sammelt eine vollständige Nachricht ein und bestätigt sie.
-    async _receive(frames) {
+    _hangUp(tx) { return this._raw(tx, [0xa8], this.patient && 1, SHORT); }
+
+    // Sendet auf dem offenen Kanal. expect: So viele Nachrichten müssen jetzt noch kommen, darauf wartet der Adapter
+    // mit patient lange. Bei 0 hört er nur kurz zu, ob noch etwas kommt.
+    _say(bytes, expect, time = SHORT) {
+      const c = this.channel;
+      return expect && (this.patient || c.single) ? this._raw(c.tx, bytes, expect) : this._raw(c.tx, bytes, 0, time);
+    }
+
+    // Sammelt eine vollständige Nachricht ein und bestätigt sie. follows am Ergebnis: Das Steuergerät hat mit dem
+    // obersten Bit der Länge eine weitere Nachricht zu derselben Anfrage angekündigt.
+    // asks: Vielleicht kommt gar nichts mehr. Dann so oft nachfragen und null statt eines Fehlers liefern.
+    async _receive(frames, asks = null) {
       const c = this.channel;
       let data = [];
       let length = null;
+      let follows = false;
       let polls = 0;
       let silent = 0;
+      const later = [];
       const pending = c.early.concat(frames);
       c.early = [];
       for (;;) {
@@ -291,57 +358,120 @@
             this.channel = null;
             throw new ChannelError('Das Steuergerät hat die Verbindung beendet.');
           }
-          if (d[0] === 0xa3) { pending.push(...await this._raw(c.tx, PARAMS_ANSWER)); continue; }
+          if (d[0] === 0xa3) {
+            // Ist schon ein Teil der Antwort da, eilt dessen Bestätigung mehr. Die Rückfrage beantwortet dann _drain().
+            if (this.patient && pending.some(isData)) later.push({ data: d });
+            else pending.push(...await this._say(PARAMS_ANSWER, this.patient ? 1 : 0));
+            continue;
+          }
           if (kind > 3) continue; // Bestätigungen und Antworten auf Verbindungstests
           const seq = d[0] & 15;
           const wantsAck = kind < 2;
           if (kind === 2 && c.single) {
-            this.bursts = true;
+            this.bursts.add(c.address);
             c.single = false;
           }
           const behind = (c.receive - seq) & 15;
           if (behind) {
             if (behind > 8) throw new ChannelError('Ein Teil der Antwort ging verloren.');
             // Wiederholung, weil unsere Bestätigung zu spät kam: noch einmal bestätigen, nicht doppelt zählen.
-            if (wantsAck) pending.push(...await this._raw(c.tx, [0xb0 | c.receive], c.single && 1));
+            if (wantsAck) pending.push(...await this._say([0xb0 | c.receive], this.patient && (!c.single || pending.some(isData)) ? 0 : 1));
             continue;
           }
           c.receive = (c.receive + 1) & 15;
           if (length === null) {
             length = ((d[1] << 8) | d[2]) & 0x7fff;
+            follows = d[1] > 0x7f;
             data = d.slice(3);
           } else {
             data.push(...d.slice(1));
           }
-          if (wantsAck) pending.push(...await this._raw(c.tx, [0xb0 | c.receive], c.single && 1));
-          if (kind & 1) {
+          const done = !!(kind & 1);
+          if (wantsAck) {
+            const goesOn = !done || follows || (data[0] === 0x7f && data[2] === 0x78);
+            pending.push(...await this._say([0xb0 | c.receive], this.patient && (!c.single || !goesOn || pending.some(isData)) ? 0 : 1, goesOn ? SHORT : LAST));
+          }
+          if (done) {
             if (data.length < length) throw new ChannelError('Ein Teil der Antwort ging verloren.');
-            c.early = pending; // die nächste Nachricht kann schon begonnen haben
-            return data.slice(0, length);
+            c.early = pending.concat(later); // die nächste Nachricht kann schon begonnen haben
+            return Object.assign(data.slice(0, length), { follows });
           }
         }
-        if (++polls > POLLS) throw new ChannelError('Das Steuergerät hat nicht rechtzeitig geantwortet.');
-        const early = this.sentAt + POLL_EVERY - this.clock.now();
+        const calm = this.patient; // hört bei jeder Nachfrage lange zu
+        const idle = asks !== null && length === null;
+        if (++polls > (idle ? asks : calm ? 8 : POLLS)) {
+          if (idle) return null;
+          throw new ChannelError('Das Steuergerät hat nicht rechtzeitig geantwortet.');
+        }
+        // Jede Nachfrage verschiebt die Wiederholung einer verpassten Nachricht um 100 ms. So lange muss der Adapter danach zuhören.
+        const early = calm ? 0 : this.sentAt + POLL_EVERY - this.clock.now();
         if (early > 0) await this.clock.sleep(early);
-        const heard = await this._raw(c.tx, [0xa3], c.single && 2); // Antwort auf A3 und eine Nachricht
+        const heard = await this._say([0xa3], 2); // Antwort auf A3 und eine Nachricht
         silent = heard.length ? 0 : silent + 1;
-        if (silent > 3) throw new ChannelError('Das Steuergerät antwortet nicht mehr.');
+        if (silent > (calm ? 1 : 3)) throw new ChannelError('Das Steuergerät antwortet nicht mehr.');
         pending.push(...heard);
+      }
+    }
+
+    // Vor einer neuen Anfrage: Was noch aussteht, gehört zur vorigen. Unbestätigt würde das Steuergerät es wiederholen
+    // und die neue Anfrage so lange nicht annehmen.
+    async _drain() {
+      const c = this.channel;
+      for (let i = 0; i < 8 && c.early.length; i++) {
+        if (c.early.some(isData) || c.early.some((f) => f.data[0] === 0xa8)) await this._receive([], 0);
+        else c.early = c.early.some((f) => f.data[0] === 0xa3) ? await this._say(PARAMS_ANSWER, 0, LAST) : [];
+      }
+      c.early = [];
+    }
+
+    // Sendet eine Anfrage, bis sie angenommen ist. Kommt sie doppelt an, erkennt das Steuergerät es an der Nummer.
+    // count: So viele Nachrichten kommen, wenn das schon bekannt ist.
+    async _submit(payload, count = 0) {
+      const c = this.channel;
+      await this._drain();
+      const seq = c.send;
+      const next = c.send = (seq + 1) & 15;
+      for (let i = 0; ; i++) {
+        const frames = await this._say([0x10 | seq, 0, payload.length, ...payload], c.single || !this.patient ? 2 : count); // 2: Bestätigung und eine Nachricht
+        const has = (...ops) => frames.some((f) => ops.includes(f.data[0]));
+        if (has(0xb0 | next, 0x90 | next, 0xa8)) return frames;
+        if (has(0x90 | seq)) { // nicht angenommen, das Steuergerät ist noch mit der vorigen Anfrage beschäftigt
+          if (i > 7) throw new ChannelError('Das Steuergerät ist noch beschäftigt.');
+          c.early = frames;
+          await this._drain();
+          await this.clock.sleep(SHORT);
+        } else if (!(this.patient && c.single) || frames.some(isData) || i > 1) return frames;
       }
     }
 
     async _exchange(payload) {
       const c = this.channel;
-      c.early = [];
-      const frame = [0x10 | c.send, 0, payload.length, ...payload];
-      c.send = (c.send + 1) & 15;
-      let message = await this._receive(await this._raw(c.tx, frame, c.single && 2)); // Bestätigung und eine Nachricht
+      const key = hex([c.address, ...payload]);
+      const frames = await this._submit(payload, this.sizes.get(key));
+      this.sizes.delete(key);
+      let message = await this._receive(frames);
+      // Kam die Antwort vollständig und ohne Fremdes an, hört der Adapter beim nächsten Mal gleich nach der letzten Nachricht auf.
+      const ops = new Set(frames.map((f) => f.data[0]));
+      const whole = frames.length > 1 && frames[0].data[0] >> 4 === 0xb && frames.slice(1).every(isData) && ops.size === frames.length;
+      if (payload[0] === 0x21 && !c.single && whole && frames.length < 10 && !c.early.length) this.sizes.set(key, frames.length);
       for (let i = 0; i < 20; i++) {
-        if (message[0] === payload[0] + 0x40) return message.slice(1);
+        if (message[0] === payload[0] + 0x40) return this._rest(message);
         if (message[0] === 0x7f && message[2] !== 0x78) throw new RefusedError(message[2]);
         message = await this._receive([]); // 78: Antwort kommt noch
       }
       throw new ChannelError('Das Steuergerät hat nicht rechtzeitig geantwortet.');
+    }
+
+    // Holt angekündigte weitere Nachrichten ab, zum Beispiel von Teilgeräten wie dem Wischermotor am Bordnetz.
+    // Sie stehen dann in more. Kommt trotz Ankündigung nichts, bleibt es bei dem, was da ist.
+    async _rest(first) {
+      const answer = Object.assign(first.slice(1), { more: [] });
+      let m = first;
+      for (let i = 0; i < 16 && m && (m.follows || m[0] === 0x7f); i++) {
+        m = await this._receive([], this.patient ? 1 : 5);
+        if (m && m[0] === first[0]) answer.more.push(m.slice(1));
+      }
+      return answer;
     }
 
     async _request(address, payload, session) {
@@ -349,7 +479,7 @@
       for (let attempt = 0; ; attempt++) {
         try {
           await this._refresh();
-          await this._open(address);
+          await this._open(address, 3, payload[0] === 0x21);
           if (session && !this.channel.session) {
             await this._exchange([0x10, 0x89]);
             this.channel.session = true;
@@ -437,14 +567,15 @@
         }
         await this._close();
         if (list.length) {
-          if (!list.some((m) => m.address === GATEWAY)) list.push({ number: 0x19, address: GATEWAY });
-          return list.sort((a, b) => a.number - b.number);
+          if (!list.some((m) => m.address === GATEWAY)) list.push({ number: 0x19, address: GATEWAY, status: null });
+          return this._mark(list.sort((a, b) => a.number - b.number));
         }
         // Ohne Liste jede Adresse anklopfen. Die VCDS-Nummer ist dann nur bei diesen bekannt.
         const known = { 0x01: 0x01, 0x02: 0x02, 0x03: 0x03, 0x1f: 0x19 };
         let broken = 0;
         for (let address = 1; address < 0x80; address++) {
           if (stopped()) return null;
+          if (this.locked.has(address)) continue;
           onStep(`Steuergeräte werden gesucht, ${Math.round((address / 0x7f) * 100)} %`);
           try {
             await this._open(address, 1);
@@ -461,14 +592,23 @@
             if (e.kind === 'silent') continue;
           }
           broken = 0;
-          list.push({ number: known[address] || null, address });
+          list.push({ number: known[address] || null, address, status: null });
         }
-        return list;
+        return this._mark(list.length ? list.concat(LOCKED.map((m) => ({ ...m, status: null }))) : list);
       });
+    }
+
+    _isLocked(module) { return this.locked.has(module.address) || LOCKED.some((m) => m.number === module.number); }
+
+    // Nennt das Gateway für Bremsen oder Airbag eine andere Adresse als üblich, ist auch diese gesperrt.
+    _mark(list) {
+      for (const m of list) if (this._isLocked(m)) this.locked.add(m.address);
+      return list.map((m) => ({ ...m, blocked: this._isLocked(m) }));
     }
 
     readModule(module) {
       return this._exclusive(async () => {
+        if (this._isLocked(module)) return { part: '', component: '', codes: null, error: LOCKED_TEXT, blocked: true };
         const result = { part: '', component: '', codes: null, error: null };
         const attempt = async (work) => {
           try {
@@ -498,6 +638,7 @@
 
     readBlock(module, number) {
       return this._exclusive(async () => {
+        if (this._isLocked(module)) throw new Error(LOCKED_TEXT);
         let d;
         try { d = (await this._read(module.address, [0x21, number])).slice(1); } catch (e) {
           this.elm.unsettled();

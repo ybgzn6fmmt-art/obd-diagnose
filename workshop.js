@@ -6,7 +6,7 @@
 
   const { openSession, engineSpeed, sendConfirmed, parseIdent } = root.CODING;
 
-  // Bleibt false, bis das Auslesen aller Steuergeräte am echten Auto geklappt hat und der Nutzer es freigibt.
+  // Bleibt false, bis das Auslesen am echten Auto sauber geklappt hat und der Nutzer es freigibt.
   // Absichtlich kein Schalter in der Oberfläche.
   const WORK_ENABLED = false;
 
@@ -119,7 +119,7 @@
       return this.bus._exclusive(async () => {
         const { bus } = this;
         if (bus.engineOnly) throw new WorkError('Dafür braucht es einen Adapter, der alle Steuergeräte erreicht.');
-        if (!this.allowed) throw new WorkError('Das ist am Auto noch gesperrt. Zuerst muss das Auslesen aller Steuergeräte geklappt haben.');
+        if (!this.allowed) throw new WorkError('Das ist am Auto noch gesperrt. Zuerst muss das Auslesen am echten Auto sauber geklappt haben.');
         if (!offered || NEVER.includes(module.number)) throw new WorkError('Das bietet die App für dieses Steuergerät nicht an.');
         try {
           await this._check();

@@ -56,7 +56,7 @@
     function blocked() {
       const { bus } = env.session();
       if (!bus) return ['Nur zum Ansehen', 'Du bist mit keinem Auto verbunden. In der Demo kannst du den Test ausprobieren.'];
-      if (!new WorkBus(bus).allowed) return ['Am Auto noch gesperrt', 'Zuerst muss das Auslesen aller Steuergeräte an deinem Auto geklappt haben. Bis dahin läuft der Test nur in der Demo.'];
+      if (!new WorkBus(bus).allowed) return ['Am Auto noch gesperrt', 'Zuerst muss das Auslesen an deinem Auto sauber geklappt haben. Bis dahin läuft der Test nur in der Demo.'];
       if (bus.engineOnly) return ['Dein Adapter erreicht nur den Motor', 'Für den Test braucht es einen Adapter, der alle Steuergeräte erreicht.'];
       return null;
     }

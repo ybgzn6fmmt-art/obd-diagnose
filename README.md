@@ -2,7 +2,7 @@
 
 Web-App zum Auslesen von Fehlercodes und Messwerten über einen ELM327-Adapter mit Bluetooth Low Energy.
 
-- **VW, Audi, Seat, Škoda (etwa 2004 bis 2010):** alle verbauten Steuergeräte und Messwertblöcke über das VW-Protokoll TP 2.0 mit KWP2000. Dieser Teil liest nur.
+- **VW, Audi, Seat, Škoda (etwa 2004 bis 2010):** die verbauten Steuergeräte und Messwertblöcke über das VW-Protokoll TP 2.0 mit KWP2000, außer Bremsen und Airbag. Dieser Teil liest nur.
 - **Andere Autos:** Fehlercodes und Istwerte des Motors über Standard-OBD2. Hier lassen sich Fehlercodes auch löschen.
 
 ## Auf dem iPhone
@@ -39,7 +39,7 @@ gehört also nicht ungeprüft in öffentliche Foren oder Issues.
 
 - `journal.js`: Protokoll über alle Verbindungen, gespeichert im Browser
 - `obd.js`: Bluetooth, ELM327, Standard-OBD2, Demo-Auto
-- `vw.js`: VW-Protokoll TP 2.0 und KWP2000, über CAN für alle Steuergeräte, über die K-Leitung für den Motor
+- `vw.js`: VW-Protokoll TP 2.0 und KWP2000, über CAN für alle Steuergeräte außer Bremsen und Airbag, über die K-Leitung für den Motor
 - `vwdata.js`: Namen der Steuergeräte, Fehlertexte, Formeln der Messwertblöcke
 - `vwtargets.js`: Namen und Sollwerte der Messwertfelder, mit Quellen
 - `vwsim.js`: nachgebauter Golf 5 für Demo und Tests
@@ -55,8 +55,10 @@ gehört also nicht ungeprüft in öffentliche Foren oder Issues.
 
 ## Grenzen
 
+- Bremsen (ABS/ESP) und Airbag spricht die App ab Version 11 gar nicht mehr an, auch nicht lesend. Am echten Golf 5 blinkten nach dem Auslesen ABS und ESP im Kombiinstrument, bis die Zündung aus und wieder an war. Die App zeigt für beide nur, ob das Gateway dort Fehler meldet.
+- Nur im Stand auslesen, nicht während der Fahrt.
 - Neuere Modelle ab etwa 2010 nutzen meist ein anderes Protokoll (UDS), das die App nicht spricht.
-- Die Bedeutung der Messwertfelder hängt vom Steuergerät ab. Formeln, Namen und Sollwerte stammen aus freien Quellen, nicht von VW. Sollwerte gibt es nur dort, wo eine Quelle sie nennt: für den Motor, die Bremsen, die Lenkhilfe und die Klimaanlage. Welche das ist, steht in `vwtargets.js`.
+- Die Bedeutung der Messwertfelder hängt vom Steuergerät ab. Formeln, Namen und Sollwerte stammen aus freien Quellen, nicht von VW. Sollwerte gibt es nur dort, wo eine Quelle sie nennt: für den Motor, die Lenkhilfe und die Klimaanlage. Welche das ist, steht in `vwtargets.js`.
 - Im VW-Modus liest die App am echten Auto nur. Codieren, Anpassungen, Löschen und Stellgliedtest sind dort gesperrt und laufen nur gegen den nachgebauten Golf.
 
 ## Quellen

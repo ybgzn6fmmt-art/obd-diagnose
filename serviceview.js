@@ -8,6 +8,7 @@
     const S = root.SERVICE;
     const { WorkBus, RULES, NEVER, WORK_ENABLED } = root.WORKSHOP;
     const $ = (id) => document.getElementById(id);
+    const RADIO = 0x56; // Nachrüstradio, am Auto hat es nicht geantwortet
     const fresh = () => Object.fromEntries(S.FUNCTIONS.map((f) => [f.id, { message: '', problem: '', note: '', cleared: [] }]));
 
     let state = fresh(); // Ergebnisse je Funktion, bleiben nach dem Trennen sichtbar, bis neu verbunden wird
@@ -198,7 +199,7 @@
     // ---------- Fehlercodes ----------
 
     const findUnits = (f) => start(f, {}, async ({ s, bus, control, say }) => {
-      const units = (await env.getModules(bus, say, () => control.stop)).filter((m) => RULES.clear.includes(m.number) && !NEVER.includes(m.number));
+      const units = (await env.getModules(bus, say, () => control.stop)).filter((m) => RULES.clear.includes(m.number) && !NEVER.includes(m.number) && m.number !== RADIO);
       if (!units.length) throw new Error('Es hat kein passendes Steuergerät geantwortet. Ist die Zündung an?');
       s.units = units;
       s.module = s.units[0];
@@ -353,7 +354,7 @@
       const top = el('dl');
       if (f.needs.length) top.append(item('Vorher', ...f.needs.map((t) => el('p', t))));
       const action = el('div', null, 'action');
-      if (f.changes && locked()) action.append(box('div', 'locked', el('b', 'Am Auto noch gesperrt', 'warn'), el('p', 'Zuerst muss das Auslesen aller Steuergeräte an deinem Auto geklappt haben. In der Demo kannst du es ausprobieren.')));
+      if (f.changes && locked()) action.append(box('div', 'locked', el('b', 'Am Auto noch gesperrt', 'warn'), el('p', 'Zuerst muss das Auslesen an deinem Auto sauber geklappt haben. In der Demo kannst du es ausprobieren.')));
       else if (BODIES[f.id]) {
         const content = BODIES[f.id](f, s);
         if (f.changes && alarm) for (const b of content) if (b.localName === 'button') b.disabled = true;

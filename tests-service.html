@@ -66,7 +66,7 @@
     eq('Funktionen: eigene Kennung, Name, Text, Quelle', S.FUNCTIONS.filter((f, i, all) => !f.name || !f.text || !S.TOPICS.includes(f.topic) || !f.sources.length
       || f.sources.some((s) => !s.name || !/^https?:\/\/\S+$/.test(s.url)) || all.findIndex((x) => x.id === f.id) !== i).map((f) => f.id), []);
     eq('Verändernde Funktionen: genau diese vier', S.FUNCTIONS.filter((f) => f.changes).map((f) => f.id), ['codes', 'service', 'pumpe', 'klappen']);
-    eq('Ungeprüft gekennzeichnet', S.FUNCTIONS.filter((f) => !f.sure).map((f) => f.id), ['injektoren', 'codes', 'pumpe', 'tasten', 'tausch']);
+    eq('Ungeprüft gekennzeichnet', S.FUNCTIONS.filter((f) => !f.sure).map((f) => f.id), ['injektoren', 'codes', 'pumpe', 'tasten']);
     const strings = [];
     const collect = (x) => { if (typeof x === 'string') { if (!/^https?:/.test(x)) strings.push(x); } else if (x && typeof x === 'object') Object.values(x).forEach(collect); };
     collect(S.FUNCTIONS); collect(S.CHANNELS); collect(S.WORDS); collect(S.LIMITS);
@@ -113,7 +113,7 @@
       const car = await open({ running: true, idle: true, asCar });
       const steps = [];
       const r = await S.measure(car.bus, ENGINE, { onStep: (n) => steps.push(n) });
-      eq(`Injektoren prüfen ${asCar ? 'am Auto' : 'in der Demo'}`, [levels(r), r.rounds, steps.length, Math.round(r.temperature), r.speed, r.reasons], [['ok', 'ok', 'ok', 'ok'], 30, 30, 88, 840, {}]);
+      eq(`Injektoren prüfen ${asCar ? 'am Auto' : 'in der Demo'}`, [levels(r), r.rounds, steps.length, Math.round(r.temperature), Math.abs(r.speed - 840) <= 12, r.reasons], [['ok', 'ok', 'ok', 'ok'], 30, 30, 88, true, {}]); // der Leerlauf im Simulator schwankt um eine Stufe
       eq('Nur gelesen, Kanal danach geschlossen', [car.sim.forbidden, car.sim.requests.filter((q) => !/^(10 89|21 (01|0D|17|12))$/.test(q.request)), car.bus.channel, car.sim.stats.unclosed], [[], [], null, 0]);
     }
     let car = await open({ running: true, idle: true, line: true });
@@ -236,7 +236,7 @@
     car = await connect();
     tap(row('codes'), 'Steuergeräte suchen');
     await idle();
-    eq('Auswahl ohne Bremsen, Airbag und Lenkung', [...q('#service-unit').options].map((o) => o.textContent).filter((t) => /Bremsen|Airbag|Lenkhilfe|Wegfahr/.test(t)).concat(q('#service-unit').options.length > 5 ? [] : ['zu kurz']), []);
+    eq('Auswahl ohne Bremsen, Airbag, Lenkung und Radio', [...q('#service-unit').options].map((o) => o.textContent).filter((t) => /Bremsen|Airbag|Lenkhilfe|Wegfahr|Radio/.test(t)).concat(q('#service-unit').options.length > 5 ? [] : ['zu kurz']), []);
     tap(row('codes'), 'Codes lesen');
     await idle();
     eq('Codes werden gezeigt', [...row('codes').querySelectorAll('.rows b')].map((b) => b.textContent), ['P0299', 'P0401']);

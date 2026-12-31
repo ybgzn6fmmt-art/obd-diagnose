@@ -10,13 +10,13 @@ Stand 30.12.2026. Auto: Golf 5 (1K), 1.9 TDI BXF, Pumpe-Düse, Motorsteuergerät
 
 **Ist vermutlich schon an:** dreimal blinken bei kurzem Antippen, Fenster per Fernbedienung.
 
-**Geht nur mit passender Ausstattung oder nach Prüfung:** Licht beim Aufschließen, Fenster schließen bei Regen, Dauerfahrlicht, Notbremsblinken, zweites Nebelschlusslicht.
+**Geht nur mit passender Ausstattung oder nach Prüfung:** Licht beim Aufschließen, Fenster schließen bei Regen, Dauerfahrlicht, zweites Nebelschlusslicht.
 
-**Geht voraussichtlich nicht:** Nebelscheinwerfer als Abbiegelicht, Spiegel elektrisch anklappen, Zeigertest.
+**Am 31.12.2026 aus der App entfernt, weil es an diesem Auto nicht geht:** Nebelscheinwerfer als Abbiegelicht (braucht ein neueres Bordnetz mit 30 Byte), Spiegel elektrisch anklappen (braucht ein Türsteuergerät ab Modelljahr 2008), Zeigertest (kann der Tacho dieser Jahre nicht), Notbremsblinken (hängt am Bremsen-Steuergerät, das die App nie anspricht), Anhängerkupplung (war nur ein Hinweis, zu ändern gibt es dort nichts).
 
 **Unklar:** welche Steuergeräte genau verbaut sind. Davon hängt ab, wo eine Einstellung liegt. Erst das Auslesen zeigt es.
 
-**Das Schreiben ist abgeschaltet**, bis das Auslesen aller Steuergeräte am echten Auto geklappt hat. Der Schalter ist die Konstante `WRITE_ENABLED` in `coding.js`.
+**Das Schreiben ist abgeschaltet**, bis das Auslesen am echten Auto sauber geklappt hat. Der Schalter ist die Konstante `WRITE_ENABLED` in `coding.js`.
 
 ## Was die App nie ändert
 
@@ -34,13 +34,13 @@ Airbag und Gurtstraffer, Bremsen mit ABS und ESP, Lenkung, Einstellungen im Moto
 | Abgasrückführung, Ladedruck, Glühkerzen prüfen | Als Prüfungen für den BXF aufgeführt, Gruppennummern in der Quelle verdeckt | [VIS4VAG BXF][vis] |
 | Klappen der Klimaanlage neu einlernen | Klima, Grundeinstellung Gruppe 1, 20 bis 40 Sekunden. Nur nach Tausch von Stellmotor oder Klimagerät | [Climatic][cl1], [Climatronic][cl2] |
 | Bremsen zurückstellen | Nicht nötig: Der Golf 5 steht nicht in der Liste der Autos mit elektrischer Handbremse. Der Kolben hinten wird mit Werkzeug zurückgedreht (Fachwissen, nicht aus der Quelle) | [Ross-Tech][epb] |
-| Partikelfilter | Nicht geklärt, ob dieses Auto einen hat | |
+| Partikelfilter | Der BXF hat ab Werk keinen, Belege in `SERVICE.md` | |
 
 Der Stand dieser Tabelle ist der vom ersten Nachlesen. Was eingebaut ist, mit neueren Belegen, steht in `SERVICE.md` und `STELLGLIEDTEST.md`.
 
 ## Funktionen je Steuergerät
 
-Alle 34 Funktionen mit Stelle, Voraussetzung, Risiko und Quelle stehen in `codingfunctions.js`. Der Bereich „Codieren“ zeigt je Funktion, was jetzt eingestellt ist und was sich ändern würde. Ändern kann er nichts.
+Alle 29 Funktionen mit Stelle, Voraussetzung, Risiko und Quelle stehen in `codingfunctions.js`. Der Bereich „Codieren“ zeigt je Funktion, was jetzt eingestellt ist und was sich ändern würde. Ändern kann er nichts.
 
 **Ungeprüft** steht überall, wo keine Quelle die Stelle für genau diese Teilenummer nennt. Belegt sind nur 09 mit E und AE und die Fahrertür 1K0 959 701 AC. Komfortsystem, Beifahrertür und alles in Anpassungskanälen bleiben ungeprüft. Bei einer unbekannten Teilenummer oder Länge zeigt die App „Unbekannt“ statt zu raten.
 
@@ -78,7 +78,7 @@ Die wichtigsten Funktionen:
 ## Erster Test am Auto
 
 1. Adapter mit der OBDLink-App aktualisieren.
-2. Alle Steuergeräte auslesen, mehrmals, jedes Mal mit gleichem Ergebnis.
+2. Die Steuergeräte auslesen (ohne Bremsen und Airbag), mehrmals, jedes Mal mit gleichem Ergebnis.
 3. Alle Codierungen sichern und die Sicherung auch außerhalb des Telefons ablegen.
 4. Teilenummern und Längen mit dieser Datei vergleichen. Passt etwas nicht, nichts ändern.
 5. Ladegerät anschließen, mindestens 12,5 V. Zündung an, Motor aus, Handbremse an. iPhone nicht sperren, App nicht wechseln.

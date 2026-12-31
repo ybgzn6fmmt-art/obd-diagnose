@@ -11,7 +11,8 @@ Stand 30.12.2026. Auto: Golf 5 (1K), 1.9 TDI BXF, Pumpe-Düse, Motorsteuergerät
 - **Service zurückstellen:** Tacho, Kanal 2 von 1 auf 0. Die Kanäle 40 bis 49 werden nur angezeigt.
 - **Kraftstoffpumpe entlüften:** Motor, Gruppe 35, 30 Sekunden, mit Restzeit und Stopp.
 - **Klappen der Klimaanlage einlernen:** Klima 08, Gruppe 1, 60 Sekunden, mit Restzeit und Stopp.
-- **Ohne App:** Fensterheber, Tasten am Tacho, Injektoren nach einem Tausch, hintere Bremse, Partikelfilter.
+- **Ohne App:** Fensterheber, Tasten am Tacho.
+- **Am 31.12.2026 entfernt:** Injektoren nach einem Tausch anlernen (gibt es beim BXF laut Quelle nicht), hintere Bremse (nichts zurückzustellen, und die App spricht die Bremsen nie an), Partikelfilter (hat der BXF ab Werk nicht). Beim Löschen von Fehlercodes fehlt jetzt das Radio, weil ein Nachrüstradio drin ist, das nicht antwortet.
 
 Pumpe und Klappen werden auch beendet, wenn man die Ansicht verlässt, trennt oder das iPhone sperrt. Löschen und Zurückstellen laufen immer zu Ende. Endet ein Vorgang nicht sauber, sagt die App, dass die Zündung aus muss, auch auf der Startseite.
 
@@ -34,12 +35,12 @@ Pumpe und Klappen werden auch beendet, wenn man die Ansicht verlässt, trennt od
 | Injektoren anlernen | Fehlt in der Liste für den [BXF][vis], steht beim [2.0 TDI mit 125 kW][visbmn] | Eine Aussage von VW fehlt |
 | Partikelfilter | BXF ohne, BXJ mit Filter: [VW-Anleitung][vw19] | Ein [Teilehändler][teile] führt trotzdem einen für den BXF |
 
-**Eigene Annahmen ohne Quelle:** Leerlauf heißt 700 bis 1000 Umdrehungen. Die 80 °C gelten für alle drei Blöcke, belegt sind sie nur für die Menge. Die vier Mengen müssen sich bis auf 1 mg aufheben, sonst steht „Unbekannt“ da. Zylinder 1 sitzt auf der Seite des Zahnriemens. Der Kolben der hinteren Bremse wird zurückgedreht.
+**Eigene Annahmen ohne Quelle:** Leerlauf heißt 700 bis 1000 Umdrehungen. Die 80 °C gelten für alle drei Blöcke, belegt sind sie nur für die Menge. Die vier Mengen müssen sich bis auf 1 mg aufheben, sonst steht „Unbekannt“ da. Zylinder 1 sitzt auf der Seite des Zahnriemens.
 
 ## Am Auto zuerst prüfen
 
 1. **Injektoren prüfen**, warm und im Leerlauf. Das geht schon jetzt. Stehen in Block 13 vier kleine Werte, die sich fast aufheben, passt die Nummer. Das Ergebnis kopieren, darin stehen auch die rohen Antworten.
-2. Alle Steuergeräte auslesen, mehrmals mit gleichem Ergebnis. Erst danach darf `WORK_ENABLED` umgestellt werden.
+2. Die Steuergeräte auslesen (ohne Bremsen und Airbag), mehrmals mit gleichem Ergebnis. Erst danach darf `WORK_ENABLED` umgestellt werden.
 3. **Service:** Stand lesen und mit dem Tacho vergleichen. Kanäle 2, 40 und 41 vor und nach dem Zurückstellen notieren. Steht Kanal 2 schon auf 0, bietet die App nichts an.
 4. **Fehlercodes:** zuerst bei einem Steuergerät mit einem alten, harmlosen Code.
 5. **Pumpe:** hören, ob sie läuft und ob „Pumpe anhalten“ sie wirklich anhält. Danach das Gleiche mit gesperrtem iPhone.

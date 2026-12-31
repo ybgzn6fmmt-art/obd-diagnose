@@ -19,12 +19,25 @@
   const eq = (name, got, want) => check(name, JSON.stringify(got) === JSON.stringify(want), `${JSON.stringify(got)} statt ${JSON.stringify(want)}`);
   const message = (p) => p.then(() => 'kein Fehler', (e) => e.message);
 
+  // Busadressen von Bremsen und Airbag. Danach blinken am echten Auto ABS und ESP, deshalb spricht die App sie nie an.
+  const LOCKED = [0x03, 0x05];
+  // Schreibt in jedem Testlauf mit, an welche Adressen ein Verbindungsaufbau hinausging, auch wenn er unterwegs verloren geht.
+  const watched = [];
+  const watch = (name, sim) => {
+    const setups = new Set();
+    const toCar = sim._toCar.bind(sim);
+    sim._toCar = (id, data) => { if (id === 0x200) setups.add(data[0]); toCar(id, data); };
+    watched.push({ name, sim, setups });
+    return setups;
+  };
+
   const open = async (options, change) => {
     const sim = new GolfSim({ virtual: true, many: true, ...options });
+    const setups = watch('Grundtests ' + JSON.stringify(options || {}), sim);
     if (change) change(sim);
     const elm = new Elm(sim);
     await elm.reset();
-    return { sim, elm, bus: new VwBus(elm, sim.clock) };
+    return { sim, elm, setups, bus: new VwBus(elm, sim.clock) };
   };
   // Vergleicht mit dem, was wirklich im Simulator gespeichert ist
   const judge = (sim, m, res) => {
@@ -37,17 +50,23 @@
   const readAll = async ({ sim, bus }) => {
     await bus.start();
     const list = await bus.modules();
-    const n = { right: 0, wrong: 0, unread: 0, total: list.length };
+    const n = { right: 0, wrong: 0, unread: 0, blocked: 0, total: list.length };
     for (const m of list) {
       const real = sim.modules.find((x) => x.addr === m.address);
       const res = await bus.readModule(m);
+      if (m.blocked || res.blocked || LOCKED.includes(m.address)) {
+        // Nur Bremsen und Airbag, in der Liste und im Ergebnis gekennzeichnet, mit Begründung und ohne Daten
+        const fine = LOCKED.includes(m.address) && m.blocked === true && res.blocked === true && res.codes === null && !res.part && /nicht an/.test(res.error);
+        n[fine ? 'blocked' : 'wrong']++;
+        continue;
+      }
       n[judge(sim, m, res)]++;
       if ((!real || !res.codes) && (real || !res.error)) n.lost = (n.lost || 0) + 1;
     }
     return n;
   };
   const text = (n) => JSON.stringify(n);
-  const count = new GolfSim({ virtual: true }).modules.length;
+  const count = new GolfSim({ virtual: true }).modules.filter((m) => !LOCKED.includes(m.addr)).length; // alle, die gelesen werden dürfen
 
   // Zeitgrenze in echter Zeit, damit eine hängende Prüfung die übrigen nicht aufhält
   const limited = (promise, ms) => {
@@ -60,6 +79,7 @@
     let car = await open();
     let n = await readAll(car);
     check('Alle Steuergeräte gelesen', n.right === count && !n.wrong && !n.lost, text(n));
+    eq('Bremsen und Airbag stehen in der Liste, werden aber nicht angesprochen', [n.blocked, LOCKED.filter((a) => car.setups.has(a))], [2, []]);
     check('Nicht erreichbares Gerät als nicht lesbar gemeldet', n.unread === 1, text(n));
     eq('Nichts Veränderndes gesendet', car.sim.forbidden, []);
     eq('Alle Kanäle ordentlich geschlossen', [car.sim.stats.unclosed, car.sim.stats.closedByModule, car.sim.stats.stopped], [0, 0, 0]);
@@ -91,7 +111,7 @@
     ]) {
       car = await open(options, change);
       try { n = await readAll(car); } catch (e) { n = { right: 0, error: e.message }; }
-      check(name, n.right >= count - unreadable && !n.wrong && (n.lost || 0) <= unreadable, text(n));
+      check(name, n.right >= count - unreadable && !n.wrong && (n.lost || 0) <= unreadable && n.blocked === 2, text(n));
     }
 
     let right = 0; let wrong = 0; let lost = 0; let starts = 0;
@@ -123,6 +143,14 @@
       return car.bus.modules(() => { step++; car.sim.opt.ignition = !(step >= from && step < to); });
     };
     const found = (await search(999, 999)).length;
+    eq('Adresssuche lässt genau Bremsen und Airbag aus', Array.from({ length: 0x7f }, (_, i) => i + 1).filter((a) => !car.setups.has(a)), LOCKED);
+    const quiet = car.sim.frames.length;
+    const refused = [];
+    for (const m of [{ number: 0x03, address: 0x03 }, { number: 0x15, address: 0x05 }, { number: null, address: 0x03 }, { number: null, address: 0x05 }]) {
+      const res = await car.bus.readModule(m);
+      refused.push(res.blocked === true && res.codes === null && /nicht an/.test(res.error), /nicht an/.test(await message(car.bus.readBlock(m, 1))));
+    }
+    eq('Bremsen und Airbag direkt gelesen: abgelehnt, nichts gesendet', [refused, car.sim.frames.length - quiet], [Array(8).fill(true), 0]);
     for (const from of [1, 40]) eq(`Zündung aus während der Suche, ab Schritt ${from}`, await message(search(from, 9999)), 'Keine Verbindung zum Datenbus. Ist die Zündung an und sitzt der Adapter fest?');
     eq('Kurze Störung während der Suche: Liste stimmt trotzdem', (await search(40, 41)).length, found);
 
@@ -168,10 +196,12 @@
   const same = (what, got, want) => (JSON.stringify(got) === JSON.stringify(want) ? '' : `${what} ${JSON.stringify(got)} statt ${JSON.stringify(want)}`);
   const must = (what, ok) => (ok ? '' : what);
   const caught = (p) => p.then(() => ({ message: 'kein Fehler' }), (e) => e);
-  const complete = (n) => must('Steuergeräte ' + text(n), n.right === count && !n.wrong && !n.lost);
+  const complete = (n) => must('Steuergeräte ' + text(n), n.right === count && !n.wrong && !n.lost && n.blocked === 2);
   const didHang = ({ sim }) => all(must('Der Simulator hat sich nicht aufgehängt', sim.stats.hangs > 0), must('Der Adapter wurde nicht geweckt', sim.stats.woken > 0));
   const isKind = (e, ...kinds) => must(`Fehlerart ${e.kind} (${e.message}) statt ${kinds.join(' oder ')}`, kinds.includes(e.kind));
-  const AIRBAG = { number: 0x15, address: 0x05 };
+  // Verlangt eine Sitzung, antwortet verzögert und meldet sich erst mit "Antwort folgt". Mit einem Fehler, damit falsche Daten auffallen.
+  const COMFORT = { number: 0x46, address: 0x21 };
+  const withFault = (sim) => { sim.modules.find((m) => m.addr === COMFORT.address).dtcs = [[1134, 0x24]]; };
   const CLUSTER = { number: 0x17, address: 0x07 };
   const ENGINE = { number: 0x01, address: 0x01 };
   // Motorwerte über genormtes OBD2. Alte Einstellungen für den CAN-Bus dürfen hier nicht mehr wirken.
@@ -256,18 +286,18 @@
       const problems = [];
       await Promise.all([1, 2, 3, 4, 5, 6, 7, 8].flatMap((nth) => [false, true].map(async (sent) => {
         const where = `Anfrage ${nth}${sent ? ', schon gesendet' : ''}: `;
-        const car = await start();
+        const car = await start({}, withFault);
         const hold = holdOne(car.sim, { nth, sent, wake });
         await car.bus.start();
         await car.bus.modules();
         hold.armed = true;
-        const hit = await car.bus.readModule(AIRBAG).catch((e) => ({ codes: null, error: e.message }));
+        const hit = await car.bus.readModule(COMFORT).catch((e) => ({ codes: null, error: e.message }));
         hold.armed = false;
         const next = await car.bus.readModule(CLUSTER);
-        const again = await car.bus.readModule(AIRBAG);
-        const problem = all(wasHeld(hold), must('falsche Daten', judge(car.sim, AIRBAG, hit) !== 'wrong'),
+        const again = await car.bus.readModule(COMFORT);
+        const problem = all(wasHeld(hold), must('falsche Daten', judge(car.sim, COMFORT, hit) !== 'wrong'),
           must('nicht lesbar, aber ohne Begründung', hit.codes || hit.error), must('nächstes Gerät: ' + (next.error || 'falsch'), judge(car.sim, CLUSTER, next) === 'right'),
-          must('erneut gelesen: ' + (again.error || 'falsch'), judge(car.sim, AIRBAG, again) === 'right'));
+          must('erneut gelesen: ' + (again.error || 'falsch'), judge(car.sim, COMFORT, again) === 'right'));
         if (problem) problems.push(where + problem);
       })));
       return problems.join(' | ');
@@ -496,11 +526,11 @@
     return must(text(sum), !sum.wrong && sum.starts >= 7 && sum.right / (sum.right + sum.lost) > 0.9);
   });
   test('OBDLink CX schläft nach langer Pause ein: Steuergeräte danach wieder lesbar', async (start) => {
-    const car = await start({ stn: true });
+    const car = await start({ stn: true }, withFault);
     await readAll(car);
     car.sim.virtualNow += 11 * 60000;
-    const res = await car.bus.readModule(AIRBAG);
-    return all(same('Eingeschlafen', car.sim.stats.naps, 1), must('Danach: ' + (res.error || 'falsch'), judge(car.sim, AIRBAG, res) === 'right'), cleanBus(car));
+    const res = await car.bus.readModule(COMFORT);
+    return all(same('Eingeschlafen', car.sim.stats.naps, 1), must('Danach: ' + (res.error || 'falsch'), judge(car.sim, COMFORT, res) === 'right'), cleanBus(car));
   });
   test('OBDLink CX schläft bei offenen Messwerten ein: nichts Falsches gesendet, danach weiter', async (start) => {
     const car = await start({ stn: true });
@@ -558,6 +588,7 @@
     const start = async (options, change) => {
       const sim = new GolfSim({ virtual: true, many: true, ...options });
       sims.push([tests[i].name, sim]);
+      watch(tests[i].name, sim);
       if (change) change(sim);
       const elm = new Elm(sim);
       elm.timeScale = 0.03;
@@ -572,6 +603,9 @@
   await Promise.all(Array.from({ length: 6 }, async () => { while (turn < tests.length) await runOne(turn++); }));
   tests.forEach(({ name }, i) => check(name, !results[i], results[i]));
   eq('Auch nach Hängern nichts Veränderndes gesendet', sims.filter(([, s]) => s.forbidden.length).map(([name, s]) => [name, s.forbidden]), []);
+  const reached = watched.filter(({ setups }) => setups.has(0x1f)).length; // sonst wäre die nächste Prüfung wertlos
+  check(`In keinem von ${watched.length} Testläufen ein Verbindungsaufbau zu Bremsen oder Airbag`, reached > 80 && !watched.some(({ sim, setups }) => LOCKED.some((a) => setups.has(a) || sim.touched.includes(a))),
+    `${reached} Läufe mit Gateway, angesprochen in: ${[...new Set(watched.filter(({ sim, setups }) => LOCKED.some((a) => setups.has(a) || sim.touched.includes(a))).map(({ name }) => name))].join(', ')}`);
 
   lines.push('', failed ? `${failed} FEHLGESCHLAGEN` : 'Alle Tests bestanden');
   show();

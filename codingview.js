@@ -121,7 +121,7 @@
         if (p.state) box.append(item(name, el('p', STATES[p.state])));
         else if (p.why) box.append(item(name, el('p', p.why)));
         if (p.change) box.append(item(p.change.on ? 'Einschalten' : 'Ausschalten', el('p', p.change.text)));
-        else if (p.state) box.append(item('Umschalten', el('p', f.chance === 'nein' ? 'Bietet die App nicht an.' : 'Nichts zu tun, es ist schon richtig eingestellt.')));
+        else if (p.state) box.append(item('Umschalten', el('p', 'Nichts zu tun, es ist schon richtig eingestellt.')));
       }
       if (f.needs) box.append(item('Voraussetzung', el('p', f.needs)));
       box.append(item('Risiko', el('p', f.risk === 'gering' ? 'Gering' : 'Mittel', f.risk === 'gering' ? '' : 'warn')));

@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="light dark">
 <title>OBD Diagnose</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="style.css?v=10">
+<link rel="stylesheet" href="style.css?v=11">
 </head>
 <body>
 <header>
@@ -27,7 +27,7 @@
       <legend>Welches Auto?</legend>
       <label>
         <input type="radio" name="mode" value="vw" checked>
-        <span><b>VW, Audi, Seat, Škoda (etwa 2004 bis 2010)</b><small>Alle Steuergeräte, zum Beispiel Golf 5</small></span>
+        <span><b>VW, Audi, Seat, Škoda (etwa 2004 bis 2010)</b><small>Alle Steuergeräte außer Bremsen und Airbag, zum Beispiel Golf 5</small></span>
       </label>
       <label>
         <input type="radio" name="mode" value="obd">
@@ -41,7 +41,7 @@
       <ul id="error-steps"></ul>
       <div id="engine-box" hidden>
         <button id="engine-only" class="main">Nur den Motor lesen</button>
-        <p class="hint">Fehlercodes und Messwerte des Motors. Das Verbinden kann bis zu 30 Sekunden dauern. Airbag, ABS und die übrigen Steuergeräte sind nicht dabei.</p>
+        <p class="hint">Fehlercodes und Messwerte des Motors. Das Verbinden kann bis zu 30 Sekunden dauern. Die übrigen Steuergeräte sind nicht dabei.</p>
       </div>
       <div id="faillog" hidden>
         <button class="copy-log">Protokoll kopieren</button>
@@ -72,7 +72,7 @@
       </ul>
       <p id="diag" class="hint"></p>
     </div>
-    <p class="hint">Version 10</p>
+    <p class="hint">Version 11</p>
   </section>
 
   <!-- Standard-OBD2 -->
@@ -100,9 +100,9 @@
   <!-- VW-Protokoll -->
   <section id="view-modules" hidden>
     <h2>Steuergeräte</h2>
-    <p id="scan-intro">Die App fragt nacheinander alle verbauten Steuergeräte nach gespeicherten Fehlern. Das kann einige Minuten dauern, lass die App so lange offen. Es wird nur gelesen, nichts gelöscht oder verändert.</p>
+    <p id="scan-intro">Lies nur im Stand aus, nicht während der Fahrt. Die App fragt die verbauten Steuergeräte nacheinander nach gespeicherten Fehlern, nur Bremsen und Airbag nicht. Das kann einige Minuten dauern, lass die App so lange offen. Es wird nur gelesen, nichts gelöscht oder verändert.</p>
     <p id="scan-summary" class="note" hidden></p>
-    <button id="scan" class="main">Alle auslesen</button>
+    <button id="scan" class="main">Steuergeräte auslesen</button>
     <div id="scan-progress" class="note" hidden>
       <p id="scan-step" role="status"></p>
       <progress id="scan-bar" max="1" aria-label="Fortschritt"></progress>
@@ -160,7 +160,7 @@
     <div class="row"><h2>Codieren</h2><button class="area-back quiet">Zurück</button></div>
     <div class="note">
       <h3>Ändern ist noch gesperrt</h3>
-      <p>Die App liest hier nur. Ändern kommt erst dazu, wenn das Auslesen aller Steuergeräte an deinem Auto geklappt hat.</p>
+      <p>Die App liest hier nur. Ändern kommt erst dazu, wenn das Auslesen an deinem Auto zuverlässig geklappt hat.</p>
     </div>
     <p id="coding-status" role="status"></p>
     <button id="coding-read" class="main" hidden>Einstellungen lesen</button>
@@ -217,25 +217,25 @@
 </dialog>
 
 <!-- Die Nummer bei jeder Änderung erhöhen, sonst zeigt das Handy die alte Version aus dem Zwischenspeicher. -->
-<script src="journal.js?v=10"></script>
-<script src="obd.js?v=10"></script>
-<script src="codes.js?v=10"></script>
-<script src="vwdata.js?v=10"></script>
-<script src="vwtargets.js?v=10"></script>
-<script src="vw.js?v=10"></script>
-<script src="vwsim.js?v=10"></script>
-<script src="turbo.js?v=10"></script>
-<script src="turboview.js?v=10"></script>
-<script src="coding.js?v=10"></script>
-<script src="codingdata.js?v=10"></script>
-<script src="codingfunctions.js?v=10"></script>
-<script src="codingview.js?v=10"></script>
-<script src="workshop.js?v=10"></script>
-<script src="service.js?v=10"></script>
-<script src="serviceview.js?v=10"></script>
-<script src="actuators.js?v=10"></script>
-<script src="actuatorview.js?v=10"></script>
-<script src="extras.js?v=10"></script>
-<script src="app.js?v=10"></script>
+<script src="journal.js?v=11"></script>
+<script src="obd.js?v=11"></script>
+<script src="codes.js?v=11"></script>
+<script src="vwdata.js?v=11"></script>
+<script src="vwtargets.js?v=11"></script>
+<script src="vw.js?v=11"></script>
+<script src="vwsim.js?v=11"></script>
+<script src="turbo.js?v=11"></script>
+<script src="turboview.js?v=11"></script>
+<script src="coding.js?v=11"></script>
+<script src="codingdata.js?v=11"></script>
+<script src="codingfunctions.js?v=11"></script>
+<script src="codingview.js?v=11"></script>
+<script src="workshop.js?v=11"></script>
+<script src="service.js?v=11"></script>
+<script src="serviceview.js?v=11"></script>
+<script src="actuators.js?v=11"></script>
+<script src="actuatorview.js?v=11"></script>
+<script src="extras.js?v=11"></script>
+<script src="app.js?v=11"></script>
 </body>
 </html>

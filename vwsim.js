@@ -56,6 +56,15 @@
   };
   const END = [0x03, 0x03, 0x04, 0xab, 0xff];
 
+  // Nur mit { golf: true }: Eigenheiten aus dem Protokoll vom echten Golf 5 am 31.12.2026.
+  // tx: Jedes Steuergerät will auf einer eigenen CAN-Kennung angesprochen werden. think: ms bis zur Antwort.
+  // sub: Teilgerät, das nach dem Hauptgerät mit einer eigenen Nachricht antwortet, wait: ms bis dahin.
+  const GOLF = {
+    0x03: { tx: 0x790, think: 60 }, 0x08: { tx: 0x33d }, 0x09: { tx: 0x339, sub: 'DEMO WISCHER', wait: 350 }, 0x15: { tx: 0x768, think: 150 },
+    0x17: { tx: 0x751, think: 350 }, 0x19: { tx: 0x32e }, 0x42: { tx: 0x310 }, 0x44: { tx: 0x7a8 }, 0x46: { tx: 0x328, sub: 'DEMO SIGNALHORN', wait: 20 }, 0x52: { tx: 0x312 },
+  };
+  const PING = 1000; // ms, so oft fragen die Steuergeräte dort von sich aus nach, ob noch jemand da ist
+
   // Nur im Verzeichnis des Gateways: nicht verbaut (Status 0), nicht erreichbar, und die Eigenheit,
   // dass die Nummern 00 und 04 mit der Adresse 13 gemeldet werden, obwohl es sie nicht gibt.
   const LISTED_ONLY = [[0x00, 0x13, 0x01], [0x04, 0x13, 0x01], [0x02, 0x02, 0x00], [0x16, 0x2c, 0x00], [0x76, 0x2a, 0x18]];
@@ -71,6 +80,9 @@
       Object.assign(this, def, { coding: toBytes(def.coding || '000000'), parts, groups, channels: { ...channels }, routine: null, finished: false });
       this.sim = sim;
       this.ch = null;
+      this.tx = 0x740;
+      this.think = 14;
+      if (sim.opt.golf) Object.assign(this, { topbit: false }, GOLF[def.number]);
     }
 
     _after(ms, fn) {
@@ -91,7 +103,7 @@
       const tick = () => {
         if (ch.state !== 'setup') return;
         if (sent > SETUP_REPEATS) { this.sim.stats.setupExpired++; this.ch = null; return; }
-        this.sim._toTester(0x200 + this.addr, [0x00, 0xd0, d[4], d[5], 0x40, 0x07, 0x01]);
+        this.sim._toTester(0x200 + this.addr, [0x00, 0xd0, d[4], d[5], this.tx & 255, this.tx >> 8, 0x01]);
         sent++;
         this._after(SETUP_REPEAT, tick);
       };
@@ -107,8 +119,9 @@
         if (ch.state === 'setup') {
           Object.assign(ch, {
             state: 'open', rxSeq: 0, txSeq: 0, block: Math.min(15, Math.max(1, d[1])), t1: timing(d[2]) || 100, gap: timing(d[4]),
-            input: [], out: [], sending: null, session: false,
+            input: [], out: [], sending: null, session: false, due: 0,
           });
+          if (this.sim.opt.golf) ch.ping = this._after(PING, () => this._ping());
         }
         this._after(4, () => this._send([0xa1, ...PARAMS]));
         this._idle();
@@ -116,11 +129,25 @@
       }
       if (ch.state !== 'open') return;
       this._idle();
-      if (op === 0xa3 && d.length === 1) { this._after(3, () => this._send([0xa1, ...PARAMS])); return; }
+      if (op === 0xa3 && d.length === 1) {
+        this._after(3, () => this._send([0xa1, ...PARAMS]));
+        const m = ch.sending;
+        if (this.sim.opt.golf && m && m.waiting >= 0) { // Die Wartezeit auf die Bestätigung beginnt neu, die Wiederholung kommt später
+          m.timer.dead = true;
+          m.timer = this._after(ch.t1, m.again);
+        }
+        return;
+      }
       if (op === 0xa4 && d.length === 1) { ch.input = []; return; }
       const kind = op >> 4;
       if (kind === 0xb || kind === 0x9) this._ack(kind, op & 15);
       else if (kind <= 3) this._data(kind, op & 15, d.slice(1));
+    }
+
+    // Bleibt die Antwort aus, fragte der Motor am echten Auto einfach eine Sekunde später wieder, der Kanal blieb offen.
+    _ping() {
+      this._send([0xa3]);
+      this.ch.ping = this._after(PING, () => this._ping());
     }
 
     // Ohne Verkehr schließt das Steuergerät den Kanal.
@@ -140,6 +167,11 @@
         if (wantsAck) ack(); // nennt den erwarteten Frame
         return;
       }
+      if (ch.due || (this.sub && ch.sending)) { // Es ist selbst noch nicht fertig: nicht angenommen, später noch einmal
+        this.sim.stats.busy++;
+        this._after(2, () => this._send([0x90 | ch.rxSeq]));
+        return;
+      }
       ch.rxSeq = (ch.rxSeq + 1) & 15;
       ch.input.push(...bytes);
       if (wantsAck) ack();
@@ -152,20 +184,41 @@
       this.sim.requests.push({ module: this.number, request: request.map((b) => hex(b)).join(' ') });
       const slow = this.sim.opt.pending.includes(this.number) && (request[0] === 0x18 || request[0] === 0x1a);
       if (slow) this._after(22, () => this._queue([0x7f, request[0], 0x78]));
-      this._after(slow ? 380 : 14, () => this._queue(this._answer(request)));
+      if (this.sim.opt.golf && this.sim.opt.pingFirst && ch.ping) {
+        ch.ping.dead = true;
+        this._after(this.think - 2, () => this._ping());
+      }
+      this._after(slow ? 380 : this.think, () => {
+        const parts = this._parts(this._answer(request));
+        ch.due = parts.length - 1;
+        this._queue(parts[0], ch.due > 0);
+        parts.slice(1).forEach((p, i) => this._after(this.wait * (i + 1), () => {
+          ch.due--;
+          this._queue(p, ch.due > 0 || this.sim.opt.openEnd);
+        }));
+      });
+    }
+
+    // Mit Teilgerät kommen Kennung und Fehlerliste in mehreren Nachrichten. So waren die ersten beiden der Fehlerliste
+    // am echten Auto zu sehen (58 01, dann 58), der Rest ist angenommen.
+    _parts(answer) {
+      if (!this.sub || (answer[0] !== 0x5a && answer[0] !== 0x58) || (answer[0] === 0x5a && answer[1] !== 0x9b)) return [answer];
+      if (answer[0] === 0x5a) return [answer, [0x5a, 0x9b, ...chars(' '.repeat(26) + this.sub)]];
+      return [[0x58, answer[1]], [0x58], ...(answer[1] ? [[0x58, ...answer.slice(2)]] : [])];
     }
 
     // Eigene Nachricht senden: Länge voran, Bestätigung nach jedem Block und am Ende
-    _queue(payload) {
-      this.ch.out.push(payload);
+    // more: Oberstes Bit der Länge, es kommt noch eine Nachricht zu derselben Anfrage.
+    _queue(payload, more = false) {
+      this.ch.out.push([payload, more]);
       this._next();
     }
 
     _next() {
       const ch = this.ch;
       if (ch.sending || !ch.out.length) return;
-      const payload = ch.out.shift();
-      const body = [(payload.length >> 8) | (this.topbit ? 0x80 : 0), payload.length & 255, ...payload];
+      const [payload, more] = ch.out.shift();
+      const body = [(payload.length >> 8) | (this.topbit || more ? 0x80 : 0), payload.length & 255, ...payload];
       const chunks = [];
       for (let i = 0; i < body.length; i += 7) chunks.push(body.slice(i, i + 7));
       ch.sending = { chunks, base: ch.txSeq, waiting: -1, timer: null };
@@ -184,10 +237,11 @@
         return;
       }
       m.waiting = k;
-      m.timer = this._after(ch.t1, () => {
+      m.again = () => {
         if (tries < ACK_REPEATS) this._frame(k, tries + 1);
         else { this.sim.stats.closedByModule++; this._close(true); }
-      });
+      };
+      m.timer = this._after(ch.t1, m.again);
     }
 
     _ack(kind, seq) {
@@ -390,6 +444,9 @@
         partial: false,     // true: schon empfangene Zeilen kommen vor dem Hänger noch an
         // Adapter mit STN-Chip wie der OBDLink CX: ST-Befehle, strenge Filter, schläft nach 10 Minuten ein.
         stn: false,
+        golf: false,        // true: Eigenheiten vom echten Golf, siehe GOLF
+        pingFirst: false,   // true: das Steuergerät fragt vor jeder Antwort nach, der ungünstigste Fall
+        openEnd: false,     // true: auch die letzte Nachricht eines Steuergeräts mit Teilgerät kündigt noch eine an
         refuse: null,       // Muster für Befehle, die dieser Adapter mit "?" ablehnt
       }, options);
       this.modules = MODULES.map((def) => new Module(this, def));
@@ -399,9 +456,10 @@
       this.work = [];       // was mit workshop gestartet, beendet und gelöscht wurde
       this.adapted = [];    // jeder gespeicherte Kanal, nur mit workshop
       this.requests = [];   // jede vollständige KWP2000-Anfrage
+      this.touched = [];    // jede Adresse, an die ein Verbindungsaufbau ging
       this.frames = [];     // Busmitschnitt, begrenzt
       this.commands = [];   // Befehle an den Adapter, begrenzt
-      this.stats = { repeats: 0, closedByModule: 0, idleClosed: 0, setupExpired: 0, sequenceErrors: 0, badLength: 0, unclosed: 0, stopped: 0, missed: 0, hangs: 0, woken: 0, naps: 0, flow: 0, padded: 0 };
+      this.stats = { repeats: 0, closedByModule: 0, idleClosed: 0, setupExpired: 0, sequenceErrors: 0, badLength: 0, unclosed: 0, busy: 0, stopped: 0, missed: 0, hangs: 0, woken: 0, naps: 0, flow: 0, padded: 0 };
       this.lastInput = 0;
       this.time = 0;        // Uhr des Busses
       this.events = [];
@@ -600,14 +658,15 @@
       if (id === 0x200) {
         // Eine auf 8 Byte aufgefüllte Anfrage wird ignoriert.
         if (data.length !== 7 || data[1] !== 0xc0 || data[6] !== 0x01) return;
+        this.touched.push(data[0]);
         const module = this.modules.find((m) => m.addr === data[0]);
         if (!module) return;
         for (const m of this.modules) {
           if (m.ch && m !== module) { this.stats.unclosed++; m.ch = null; }
         }
         module.setup(data);
-      } else if (id === 0x740) {
-        const module = this.modules.find((m) => m.ch);
+      } else {
+        const module = this.modules.find((m) => m.ch && m.tx === id);
         if (module) module.receive(data);
       }
     }
@@ -656,11 +715,13 @@
         this.pass.push([parseInt(m[1], 16), parseInt(m[2], 16)]);
         return say('OK');
       }
-      if ((m = /^PX(?:H:([0-9A-F]{3}),)?D:((?:[0-9A-F]{2})+)(?:,R:([1-9]))?$/.exec(c))) {
+      if ((m = /^PX(?:H:([0-9A-F]{3}),)?D:((?:[0-9A-F]{2})+)(?:,T:(\d+))?(?:,R:([1-9]))?$/.exec(c))) {
         const { header } = this;
         this.header = m[1] || header;
-        const result = this._request(m[2] + (m[3] || ''), t);
+        this.once = Number(m[3]) || 0; // eigene Hörzeit in ms, nur für diese Nachricht
+        const result = this._request(m[2] + (m[4] || ''), t);
         this.header = header;
+        this.once = 0;
         return result;
       }
       return say('?');
@@ -773,7 +834,7 @@
 
       this._runUntil(t + 1);
       // Mit angepasster Wartezeit hört der Adapter kürzer zu als mit ATST eingestellt.
-      const full = this.st * 4.096;
+      const full = this.once || this.st * 4.096;
       const window = this.adaptive ? Math.min(full, 24) : full;
       const w = { lines: [], window, deadline: this.time + window, count, full: false };
       const header = parseInt((this.header || '7DF').slice(-3), 16) & 0x7ff;

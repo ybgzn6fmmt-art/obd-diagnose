@@ -14,7 +14,6 @@
   const AE = { name: 'vagcode.info, 3C0 937 049 AE', url: 'https://vagcode.info/en/components/7a623dba48c5f5a10722ca9922cefa0d.html' };
   const OPEN = { name: 'OpenOBD (Archiv)', url: 'https://web.archive.org/web/20081223132547/http://de.openobd.org/vw/golf_1k.htm' };
   const SEAT = { name: 'SeatCupra-Forum', url: 'https://www.seatcupra.net/forums/threads/remote-window-closure-opening-with-vag-com.93787/' };
-  const TDI = { name: 'TDIClub-Forum', url: 'http://www.forums.tdiclub.com/showthread.php?t=420508' };
   const POWER = ross('VW_Golf_(1K)_Central_Electronics');
   const COMFORT = ross('VW_Golf_(1K)_Comfort_System');
   const DOOR = ross('VW_Golf_(1K)_Door_Electronics_Driver');
@@ -39,8 +38,8 @@
     { number: 0x46, kind: 'long', part: /^1K0959433/, lengths: [19], sure: false, bits: long },
   ];
   // Ross-Tech nennt bei der Fahrertür als Beispiel nur den Buchstaben AC.
-  const doors = (n, sure = true) => [
-    ...(sure ? [{ number: 0x42, kind: 'short', part: /^1K0959701AC$/, lengths: [3], sure: true, bits: [value(n)] }] : []),
+  const doors = (n) => [
+    { number: 0x42, kind: 'short', part: /^1K0959701AC$/, lengths: [3], sure: true, bits: [value(n)] },
     { number: 0x42, kind: 'short', part: /^1K0959701/, lengths: [3], sure: false, bits: [value(n)] },
     { number: 0x52, kind: 'short', part: /^1K0959702/, lengths: [3], sure: false, bits: [value(n)] },
   ];
@@ -51,11 +50,11 @@
   const GLASS = 'Wischer und Scheiben';
   const DOORS = 'Türen, Fenster und Spiegel';
   const DISPLAY = 'Anzeigen';
-  const RETROFIT = 'Nachrüsten und Anhänger';
+  const RETROFIT = 'Nachrüsten';
 
   const CHANCES = {
     ja: 'Geht voraussichtlich', an: 'Vermutlich schon an', ausstattung: 'Nur mit passender Ausstattung',
-    pruefen: 'Erst prüfen, dann ändern', offen: 'Noch unklar', nein: 'Geht hier wohl nicht',
+    pruefen: 'Erst prüfen, dann ändern', offen: 'Noch unklar',
   };
 
   const CODE = 'Laut Ross-Tech verlangt das Kombiinstrument für Anpassungen einen Zugangscode.';
@@ -74,9 +73,7 @@
     { id: 'tuerlicht', number: 0x42, topic: LIGHT, name: 'Licht in der Tür beim Aussteigen', chance: 'ausstattung', spots: doors(64), needs: 'Eingebaute Leuchte', risk: 'gering', sources: [DOOR, vag('activate-lower-door-lights-retrofit')] },
     { id: 'led-kennzeichen', number: 0x09, topic: LIGHT, name: 'Keine Ausfallmeldung bei LED-Kennzeichenlicht', chance: 'pruefen', spots: power(at(18, 0, 0)), needs: 'Zugelassene LED-Lampen', risk: 'gering', note: 'Ein echter Ausfall wird dann nicht mehr gemeldet.', sources: [E, AE, vag('deactivate-burnt-out-bulb-display')] },
     { id: 'dauerfahrlicht', number: 0x09, topic: LIGHT, name: 'Dauerfahrlicht mit allen Leuchten', chance: 'pruefen', spots: power(at(0, 3), need(0, 4, 0)), risk: 'gering', note: ASK + ' Die Variante, bei der das Auto hinten dunkel bleibt, bietet die App nicht an.', sources: [E, AE, OPEN] },
-    { id: 'notbremsblinken', number: 0x09, topic: LIGHT, name: 'Bremslicht blinkt bei Vollbremsung', chance: 'pruefen', spots: power(at(17, 0)), needs: 'Passendes Bremsen-Steuergerät', risk: 'gering', note: ASK, sources: [E, AE, OPEN] },
     { id: 'nebelschluss-zwei', number: 0x09, topic: LIGHT, name: 'Zweites Nebelschlusslicht', chance: 'pruefen', spots: power(at(3, 1, 0), at(4, 4)), needs: 'Zweite Lampe mit Kabel, Buchstabe F auf dem Glas', risk: 'mittel', note: 'Ohne passende Leuchte nicht zulässig, dazu kommt ein Fehlereintrag.', sources: [E, AE, OPEN] },
-    { id: 'abbiegelicht', number: 0x09, topic: LIGHT, name: 'Nebelscheinwerfer als Abbiegelicht', chance: 'nein', needs: 'Neueres Bordnetz mit 30 Byte', risk: 'mittel', note: 'Den Bordnetz-Steuergeräten von 2007 fehlt die nötige Stelle. Erlaubt nur mit Buchstabe K auf dem Glas.', sources: [vag('corner-lights-activation'), AE] },
 
     { id: 'heckwischer-rueckwaerts-intervall', number: 0x09, topic: GLASS, name: 'Heckwischer wischt rückwärts mit, wenn vorn Intervall läuft', chance: 'ja', spots: power(at(2, 0)), needs: 'Heckwischer', risk: 'gering', sources: [E, AE, vag('disable-rear-wiper-when-reversing')] },
     { id: 'heckwischer-rueckwaerts-dauer', number: 0x09, topic: GLASS, name: 'Heckwischer wischt rückwärts mit, wenn vorn dauernd gewischt wird', chance: 'ja', spots: power(at(1, 7)), needs: 'Heckwischer', risk: 'gering', sources: [E, AE, OPEN] },
@@ -94,14 +91,11 @@
     { id: 'regenschliessen', number: 0x46, topic: DOORS, name: 'Fenster schließen bei Regen', chance: 'ausstattung', spots: comfort(null, [at(9, 1), need(9, 2, 0)]), needs: 'Licht- und Regensensor, geprüfter Einklemmschutz', risk: 'mittel', note: 'Der Sensor selbst muss auch umgestellt werden, das zeigt die App nicht an.', sources: [ross('VW_Golf_(1K)_Rain/Light_Sensor'), vag('automatic-closing-of-windows-and-roof-in-case-of-rain')] },
     { id: 'spiegel-absenken', number: 0x46, topic: DOORS, name: 'Beifahrerspiegel senkt sich beim Rückwärtsfahren', chance: 'offen', spots: comfort([at(9, 7)], [at(14, 7)]), needs: 'Je nach Quelle Sitz mit Speicher oder Spiegelpaket ab Modelljahr 2007', risk: 'gering', note: 'Im selben Byte steht die Ausstattung der Türen und Fenster.', sources: [OPEN] },
     { id: 'fenster-automatik', number: 0x42, topic: DOORS, name: 'Fenster ganz auf und zu mit einem Druck', chance: 'an', spots: doors(16), risk: 'gering', note: 'Der Einklemmschutz muss an bleiben.', sources: [DOOR, OPEN] },
-    { id: 'spiegel-anklappen', number: 0x42, topic: DOORS, name: 'Spiegel elektrisch anklappen', chance: 'nein', spots: doors(4096, false), needs: 'Anklappbare Spiegel und Türsteuergerät ab Modelljahr 2008', risk: 'gering', sources: [DOOR] },
 
     { id: 'verbrauchsanzeige', number: 0x17, topic: DISPLAY, name: 'Verbrauchsanzeige genauer einstellen', chance: 'offen', channel: '3', needs: 'Bordcomputer', risk: 'gering', note: CODE, sources: [CLUSTER, vag('correction-of-odb-consumption-display')] },
     { id: 'sprache', number: 0x17, topic: DISPLAY, name: 'Sprache der Anzeige', chance: 'offen', channel: '4', needs: 'Anzeige mit Text', risk: 'gering', note: CODE, sources: [CLUSTER, vag('change-odb-language')] },
-    { id: 'zeigertest', number: 0x17, topic: DISPLAY, name: 'Zeiger schlagen beim Einschalten der Zündung aus', chance: 'nein', risk: 'gering', note: 'Die Kombiinstrumente dieser Jahre können es laut Forum nicht.', sources: [TDI] },
 
     { id: 'verbauliste', number: 0x19, topic: RETROFIT, name: 'Nachgerüstetes Steuergerät anmelden', chance: 'offen', needs: 'Nur nach einem Umbau', risk: 'mittel', note: 'Falsch gesetzt fehlen Steuergeräte und es gibt Fehlereinträge. Die App liest diese Liste nur.', sources: [ross('VW_Golf_(1K)_CAN-Gateway'), OPEN] },
-    { id: 'anhaenger', number: 0x69, topic: RETROFIT, name: 'Anhängerkupplung', chance: 'nein', risk: 'gering', note: 'Ab Werk eingerichtet. Hier steht nur das Land, zu gewinnen gibt es nichts.', sources: [ross('VW_Golf_(1K)_Trailer')] },
   ].map((f) => ({ needs: '', note: '', channel: '', spots: [], keep: false, ...f }));
 
   // ---------- Was die gelesene Codierung sagt ----------
@@ -144,7 +138,7 @@
     const spot = f.spots.find((s) => fits(s, c));
     if (!spot) return none(`Für das Steuergerät ${c.part} mit ${c.bytes.length} Byte Codierung ist die Stelle nicht bekannt.`);
     const state = stateOf(spot, c.bytes);
-    const offered = f.chance !== 'nein' && !(f.keep && state === 'an');
+    const offered = !(f.keep && state === 'an');
     const on = state !== 'an';
     const bytes = offered ? switched(spot, c.bytes, on) : null;
     return { number, state, sure: spot.sure, why: '', spot, change: bytes && { on, bytes, text: difference(c.kind, c.bytes, bytes) } };

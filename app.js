@@ -10,7 +10,8 @@
   const ENGINE = 0x01;
   const GEARBOX = 0x02;
   const AIRBAG = 0x15;
-  const VERSION = 10;
+  const RADIO = 0x56;
+  const VERSION = 11;
 
   let elm = null;
   let connecting = null; // Adapter, mit dem gerade erst das Auto gesucht wird
@@ -446,7 +447,7 @@
         title: 'Dein Adapter kann das VW-Protokoll wohl nicht',
         text: `Der Motor antwortet, die Zündung ist also an. ${can === 'hang'
           ? 'Auf dem CAN-Bus, über den die übrigen Steuergeräte laufen, hängt sich der Adapter aber auf.'
-          : 'Sobald die App die übrigen Steuergeräte anspricht, macht der Adapter aber nicht mit.'} Für Airbag, ABS und die anderen brauchst du vermutlich einen anderen Adapter.`,
+          : 'Sobald die App die übrigen Steuergeräte anspricht, macht der Adapter aber nicht mit.'} Für die übrigen Steuergeräte brauchst du vermutlich einen anderen Adapter.`,
         steps: ['Den Motor kannst du schon jetzt auslesen.', 'Kopiere das Protokoll und lass es prüfen, bevor du etwas kaufst.', ...weakStep],
       };
     }
@@ -650,7 +651,7 @@
   function logShown(name, box) {
     if (Date.now() - shownAt < 5000) return;
     shownAt = Date.now();
-    JOURNAL.add(`Angezeigt, ${name}: ${[...box.querySelectorAll('.tile')].map((t) => `${t.querySelector('.name').textContent} ${t.querySelector('.num').textContent}`).join(' | ')}`);
+    JOURNAL.add(`Angezeigt, ${name}: ${[...box.querySelectorAll('.tile:not([hidden])')].map((t) => `${t.querySelector('.name').textContent} ${t.querySelector('.num').textContent}`).join(' | ')}`);
   }
 
   async function poll(run) {
@@ -721,9 +722,9 @@
     if (!moduleList) {
       const found = await current.modules(onStep, stopped);
       if (current !== bus || !found) return [];
-      if (!found.length) return []; // nicht merken, sonst bliebe die Liste leer, bis man neu verbindet
+      if (!found.some((m) => !m.blocked)) return []; // nicht merken, sonst bliebe die Liste leer, bis man neu verbindet
       moduleList = found;
-      JOURNAL.add(`Gefunden: ${found.map((m) => `${moduleName(m)} (Bus ${hex2(m.address)})`).join(', ')}`);
+      JOURNAL.add(`Gefunden: ${found.map((m) => `${moduleName(m)} (Bus ${hex2(m.address)}${m.status == null ? '' : `, Status ${hex2(m.status)}`}${m.blocked ? ', gesperrt' : ''})`).join(', ')}`);
     }
     return moduleList;
   }
@@ -748,10 +749,10 @@
     blockHistory = [];
     extras.reset();
     $('modules').replaceChildren();
-    $('scan').textContent = bus.engineOnly ? 'Motor auslesen' : 'Alle auslesen';
+    $('scan').textContent = bus.engineOnly ? 'Motor auslesen' : 'Steuergeräte auslesen';
     $('scan-intro').textContent = bus.engineOnly
-      ? 'Dein Adapter erreicht nur den Motor. Die App liest dort die VW-Fehlercodes, unter „Messwerte“ findest du Ladedruck, Luftmasse und mehr. Es wird nur gelesen, nichts gelöscht oder verändert.'
-      : 'Die App fragt nacheinander alle verbauten Steuergeräte nach gespeicherten Fehlern. Das kann einige Minuten dauern, lass die App so lange offen. Es wird nur gelesen, nichts gelöscht oder verändert.';
+      ? 'Dein Adapter erreicht nur den Motor. Die App liest dort die VW-Fehlercodes, unter „Messwerte“ findest du Ladedruck, Luftmasse und mehr. Lies die Fehler nur im Stand aus. Es wird nur gelesen, nichts gelöscht oder verändert.'
+      : 'Lies nur im Stand aus, nicht während der Fahrt. Die App fragt die verbauten Steuergeräte nacheinander nach gespeicherten Fehlern, nur Bremsen und Airbag nicht. Das kann einige Minuten dauern, lass die App so lange offen. Es wird nur gelesen, nichts gelöscht oder verändert.';
     $('scan-intro').hidden = false;
     $('scan-summary').hidden = $('copy-report').hidden = $('no-gearbox').hidden = true;
   }
@@ -782,23 +783,29 @@
     let failure = null;
     try {
       await exclusive(async () => {
-        const list = await getModules(current, step, () => job.stop || scan !== job);
+        const all = await getModules(current, step, () => job.stop || scan !== job);
+        const list = all.filter((m) => !m.blocked);
         scanInfo.total = list.length;
+        const readOne = async (m) => {
+          let res;
+          try {
+            res = await current.readModule(m);
+          } catch (e) {
+            trouble(moduleName(m), e);
+            res = { part: '', component: '', codes: null, error: errorText(e) };
+          }
+          JOURNAL.add(`Ergebnis ${moduleName(m)}, Bus ${hex2(m.address)}: ${partLine(m, res)}; ${res.codes ? `${res.codes.length} Fehler ${res.codes.map((c) => `${c.code}/${hex2(c.status)}`).join(' ')}` : unreadText(m, res)}`);
+          if (scan !== job) return; // Verbindung weg: der letzte Versuch zählt nicht als Ergebnis
+          results.push({ module: m, res });
+          $('modules').append(moduleCard(m, res));
+        };
         for (let i = 0; i < list.length && !job.stop && scan === job; i++) {
           step(`${moduleName(list[i])} wird gelesen, ${i + 1} von ${list.length}`);
           $('scan-bar').value = i / list.length;
-          let res;
-          try {
-            res = await current.readModule(list[i]);
-          } catch (e) {
-            trouble(moduleName(list[i]), e);
-            res = { part: '', component: '', codes: null, error: errorText(e) };
-          }
-          JOURNAL.add(`Ergebnis ${moduleName(list[i])}, Bus ${hex2(list[i].address)}: ${partLine(list[i], res)}; ${res.codes ? `${res.codes.length} Fehler ${res.codes.map((c) => `${c.code}/${hex2(c.status)}`).join(' ')}` : 'nicht lesbar, ' + reason(res)}`);
-          if (scan !== job) return; // Verbindung weg: der letzte Versuch zählt nicht als Ergebnis
-          results.push({ module: list[i], res });
-          $('modules').append(moduleCard(list[i], res));
+          await readOne(list[i]);
         }
+        // Gesperrte Geräte kosten keine Zeit. Sie stehen auch nach einem Abbruch da, sonst wirkten sie wie geprüft.
+        for (const m of all) if (m.blocked && scan === job) await readOne(m);
       });
     } catch (e) {
       trouble('Auslesen', e);
@@ -806,7 +813,8 @@
     }
     if (scan !== job) return;
     scan = null;
-    scanInfo.stopped = job.stop && (!scanInfo.total || results.length < scanInfo.total);
+    const asked = results.filter(({ res }) => !res.blocked);
+    scanInfo.stopped = job.stop && (!scanInfo.total || asked.length < scanInfo.total);
     scanUi(false);
     $('scan').textContent = 'Neu auslesen';
     if (failure) {
@@ -814,32 +822,47 @@
       $('modules').replaceChildren(el('p', failure, 'note bad'));
       return;
     }
-    const rank = ({ res }) => (res.codes && res.codes.length ? 0 : res.codes ? 2 : 1);
+    const rank = ({ module, res }) => (res.codes ? (res.codes.length ? 0 : 2) : res.blocked && module.status !== FAULTY ? 3 : 1);
     results = results.map((r, i) => [r, i]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map(([r]) => r);
     $('modules').replaceChildren(...results.map(({ module, res }) => moduleCard(module, res)));
     $('scan-summary').textContent = summary();
     $('scan-summary').hidden = false;
     $('copy-report').hidden = !results.length;
-    $('no-gearbox').hidden = current.engineOnly || scanInfo.stopped || !results.length || results.some(({ module }) => module.number === GEARBOX);
+    $('no-gearbox').hidden = current.engineOnly || scanInfo.stopped || !asked.length || results.some(({ module }) => module.number === GEARBOX);
   }
 
   function summary() {
-    const read = results.filter(({ res }) => res.codes);
+    const asked = results.filter(({ res }) => !res.blocked);
+    const read = asked.filter(({ res }) => res.codes);
     const faulty = read.filter(({ res }) => res.codes.length);
     const total = faulty.reduce((n, { res }) => n + res.codes.length, 0);
-    const lost = results.length - read.length;
+    const lost = asked.length - read.length;
+    const names = (list) => list.map(({ module }) => module).sort((a, b) => a.number - b.number).map(moduleName).join(', ').replace(/, ([^,]*)$/, ' und $1');
+    const blocked = results.filter(({ res }) => res.blocked);
+    const reported = results.filter(({ module, res }) => !res.codes && module.status === FAULTY);
     const parts = [];
     if (scanInfo.stopped && !scanInfo.total) parts.push('Suche abgebrochen.');
-    else if (scanInfo.stopped) parts.push(`Abgebrochen nach ${results.length} von ${scanInfo.total} Steuergeräten.`);
-    if (!results.length && !scanInfo.stopped) parts.push('Es hat kein Steuergerät geantwortet. Ist die Zündung an?');
+    else if (scanInfo.stopped) parts.push(`Abgebrochen nach ${asked.length} von ${scanInfo.total} Steuergeräten.`);
+    if (!asked.length && !scanInfo.stopped) parts.push('Es hat kein Steuergerät geantwortet. Ist die Zündung an?');
     if (total) parts.push(`${count(total, 'Fehler', 'Fehler')} in ${count(faulty.length, 'Steuergerät', 'Steuergeräten')}.`);
     else if (read.length) parts.push(read.length === 1 ? 'Keine Fehler im gelesenen Steuergerät.' : `Keine Fehler in den ${read.length} gelesenen Steuergeräten.`);
     if (lost) parts.push(`${count(lost, 'Steuergerät war', 'Steuergeräte waren')} nicht lesbar, dort können trotzdem Fehler gespeichert sein.`);
+    if (blocked.length) parts.push(`Nicht geprüft: ${names(blocked)}.`);
+    if (reported.length) parts.push(`Laut Gateway sind Fehler gespeichert in: ${names(reported)}.`);
     return parts.join(' ');
   }
 
   const NO_TEXT = 'Keine Beschreibung in der App. Suche nach dem Code zusammen mit VW.';
   const reason = (res) => res.error || 'Das Steuergerät hat nicht geantwortet.';
+  // Status im Verzeichnis des Gateways. Am echten Golf stimmte er bei allen Steuergeräten, die sich lesen ließen.
+  const FAULTY = 5;
+  const GATEWAY_SAYS = { 1: 'Laut Gateway ist dort kein Fehler gespeichert.', [FAULTY]: 'Laut Gateway sind dort Fehler gespeichert.' };
+  // Was es zu einem nicht gelesenen Steuergerät zu sagen gibt
+  const unread = (m, res) => [
+    res.blocked ? 'Nicht angesprochen' : 'Nicht lesbar', reason(res), GATEWAY_SAYS[m.status],
+    m.number === RADIO && 'Ein Nachrüstradio beantwortet diese Abfrage meist nicht.',
+  ].filter(Boolean);
+  const unreadText = (m, res) => { const [title, ...notes] = unread(m, res); return `${title}: ${notes.join(' ')}`; };
   // Manche Kombiinstrumente nennen im Gerätenamen die Fahrgestellnummer und die Nummer der Wegfahrsperre.
   // Beides gehört nicht in einen Bericht, den man weitergibt.
   const withoutIds = (x) => String(x || '').replace(/[A-HJ-NPR-Z0-9]{13}\d{4}|[A-Z]{2}[A-Z0-9]\dZ\d[A-Z]\d{7}/g, '').replace(/\s+/g, ' ').trim();
@@ -855,11 +878,13 @@
     const card = el('article', null, 'module');
     const head = el('div', null, 'head');
     const faults = res.codes || [];
-    const status = !res.codes ? el('span', 'Nicht lesbar', 'warn')
+    const [title, ...notes] = res.codes ? [] : unread(m, res);
+    const status = title ? el('span', title, res.blocked ? 'soft' : 'warn')
       : faults.length ? el('span', count(faults.length, 'Fehler', 'Fehler'), 'bad') : el('span', 'Keine Fehler', 'soft');
     head.append(el('h3', moduleName(m)), status);
     card.append(head, el('p', partLine(m, res), 'soft'));
-    if (!res.codes) card.append(el('p', reason(res)));
+    card.append(...notes.map((n) => el('p', n)));
+    if (m.number === AIRBAG && m.status === FAULTY) card.append(el('p', 'Arbeiten am Airbag gehören in eine Fachwerkstatt.', 'warn'));
     if (faults.length) {
       const ul = el('ul');
       for (const c of faults) {
@@ -874,7 +899,6 @@
         ul.append(li);
       }
       card.append(ul);
-      if (m.number === AIRBAG) card.append(el('p', 'Arbeiten am Airbag gehören in eine Fachwerkstatt.', 'warn'));
     }
     return card;
   }
@@ -885,7 +909,7 @@
     lines.push(summary(), '');
     for (const { module, res } of results) {
       lines.push(moduleName(module), '  ' + partLine(module, res));
-      if (!res.codes) lines.push('  Nicht lesbar: ' + reason(res));
+      if (!res.codes) lines.push('  ' + unreadText(module, res));
       else if (!res.codes.length) lines.push('  Keine Fehler');
       else {
         for (const c of res.codes) {
@@ -937,14 +961,15 @@
 
   function buildModuleSelect(list) {
     const box = $('block-module');
-    box.replaceChildren(...list.map((m, i) => {
+    const usable = list.filter((m) => !m.blocked);
+    box.replaceChildren(...usable.map((m) => {
       const o = el('option', moduleName(m));
-      o.value = String(i);
+      o.value = String(list.indexOf(m)); // Platz in der ganzen Liste, auch mit gesperrten Geräten
       return o;
     }));
-    box.disabled = !list.length;
-    if (!selection.module && list.length) {
-      const module = list.find((m) => m.number === ENGINE) || list[0];
+    box.disabled = !usable.length;
+    if (!selection.module && usable.length) {
+      const module = usable.find((m) => m.number === ENGINE) || usable[0];
       const first = window.VWDATA.engineBlocks[0];
       selection = { module, block: module.number === ENGINE && first ? first.block : 1 };
     }
@@ -1022,6 +1047,9 @@
       const h = blockHistory[i] || (blockHistory[i] = {});
       const numeric = typeof v.number === 'number' && Number.isFinite(v.number);
       const text = String(v.text);
+      // Manche Steuergeräte schicken acht Felder, die hinteren leer.
+      h.used = h.used || i < 4 || !(['', '–'].includes(text.trim()) || (f.id === 37 && !f.a && !f.b));
+      tile.hidden = !h.used;
       if (numeric) addPoint(h, v.number, text);
       tile.classList.toggle('text', !numeric);
       tile.classList.toggle('long', text.length > 7);

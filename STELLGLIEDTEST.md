@@ -6,7 +6,8 @@ Stand 30.12.2026. Auto: Golf 5 (1K), 1.9 TDI BXF, Pumpe-Düse, Motorsteuergerät
 
 ## Was drin ist
 
-- Zehn Bereiche: Motor 01, Klima 08, Bordnetz 09, Tacho 17, Komfort 46, Türen 42 und 52, Radio 56, Anhänger 69, Einparkhilfe 76. Starten lässt sich nur, was das Auto wirklich meldet.
+- Neun Bereiche: Motor 01, Klima 08, Bordnetz 09, Tacho 17, Komfort 46, Türen 42 und 52, Anhänger 69, Einparkhilfe 76. Starten lässt sich nur, was das Auto wirklich meldet.
+- Am 31.12.2026 entfernt: Radio 56 (Nachrüstradio, antwortet nicht), Temperaturklappe V68 (nur bei Climatic, dieses Auto hat laut Auslesen eine Climatronic), Spiegel anklappen (braucht laut Ross-Tech ein Türsteuergerät ab Modelljahr 2008).
 - Je Bereich die Bauteile, die drankommen können: woran du merkst, dass es geht, Vorsicht, Voraussetzung, Belegstand, Quellen. Das geht auch ohne Auto.
 - Vor dem Start eine Seite mit Warnungen. Bei Komfort und Türen muss zusätzlich ein Haken gesetzt werden.
 - Im Test: das Bauteil, das das Steuergerät selbst nennt, „Weiter“, „Stopp“ und drei freiwillige Antworten. Beendet wird auch beim Verlassen, bei gesperrtem iPhone und nach 30 Sekunden ohne „Weiter“.
@@ -26,7 +27,7 @@ Stand 30.12.2026. Auto: Golf 5 (1K), 1.9 TDI BXF, Pumpe-Düse, Motorsteuergerät
 | Bordnetz: Licht und Wischer beim Golf 5 | [Schlagzeilenkäfer][licht], [Fabucar][wischer] |
 | Tacho: Zeiger und Lampen beim Golf 5 | [VCDS-Forum][tacho] |
 | Türen: Fenster, Spiegel, Blinker, Schloss beim Golf 5 | [Fabucar][tuer], [meinGolf.de][fenster] |
-| Radio RCD 300 und Einparkhilfe haben beim Golf 5 einen Test | [Dieselschrauber][radio], [Werkstatthandbuch][park] |
+| Die Einparkhilfe hat beim Golf 5 einen Test | [Werkstatthandbuch][park] |
 
 Die Quellen zu jedem einzelnen Bauteil stehen in `actuators.js` und in der App.
 
@@ -38,11 +39,11 @@ Die Quellen zu jedem einzelnen Bauteil stehen in `actuators.js` und in der App.
 - **Einklemmschutz** im Test: nichts gefunden. Die Fensterrichtung war bei einem Golf 5 vertauscht.
 - **Ende bei Abbruch:** Dass ein Test beim Trennen von selbst endet, ist nicht belegt. Die App sagt dann, dass die Zündung aus muss.
 - **01237 (Abstellventil N109)** steht in einer Sammelliste für Diesel, ist hier aber ohne Namen. Das Ventil gehört laut Recherche zu älteren Motoren.
-- **Komfort, Radio, Anhänger, Einparkhilfe:** Einzelne Bauteile sind meist nur an verwandten Autos belegt.
+- **Komfort, Anhänger, Einparkhilfe:** Einzelne Bauteile sind meist nur an verwandten Autos belegt.
 
 ## Am Auto zuerst prüfen
 
-1. Alle Steuergeräte auslesen, mehrmals mit gleichem Ergebnis. Erst danach darf `WORK_ENABLED` umgestellt werden.
+1. Die Steuergeräte auslesen (ohne Bremsen und Airbag), mehrmals mit gleichem Ergebnis. Erst danach darf `WORK_ENABLED` umgestellt werden.
 2. Mit dem **Tacho** anfangen. Dort bewegt sich nur etwas hinter Glas.
 3. Prüfen, ob „Stopp“ den Test wirklich beendet. Danach das Gleiche mit gesperrtem iPhone.
 4. Schauen, ob das Bauteil schon beim ersten Anzeigen arbeitet oder erst nach „Weiter“. Die Zahl hinter „Weiter getippt“ im Ergebnis zeigt es.
@@ -61,5 +62,4 @@ Die Quellen zu jedem einzelnen Bauteil stehen in `actuators.js` und in der App.
 [tacho]: https://forum.vcdspro.de/index.php?/topic/3036-stellglieddiagnose-funktioniert-nicht/
 [tuer]: https://app.fabucar.de/beitraege/ae2584f1-f6f4-46ba-936e-3a985f447484/trsteuergert-identifizieren-vw-golf-5-1k1-19-tdi--vw-golf-v-
 [fenster]: https://www.meingolf.de/thread/221128-t%C3%BCrsteuerger%C3%A4t-vom-passat-3c-fensterheber-richtung-verdreht/
-[radio]: https://community.dieselschrauber.org/viewtopic.php?t=6961
 [park]: https://workshop-manuals.com/volkswagen/golf-mk5/vehicle_electrics/electrical_system/lights_lamps_switches_outside/parking_aid/final_control_diagnosis/
