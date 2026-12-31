@@ -12,7 +12,7 @@
 (async () => {
   const { Elm } = OBD;
   const { VwBus } = VW;
-  const { WorkBus, WORK_ENABLED, NEVER, RULES, SHAPES, parseTest, parseChannel } = WORKSHOP;
+  const { WorkBus, WORK_ENABLED, RELEASED, NEVER, RULES, SHAPES, parseTest, parseChannel } = WORKSHOP;
   const lines = []; let failed = 0;
   const show = () => { document.getElementById('out').textContent = lines.join('\n'); };
   const check = (name, ok, detail) => { if (!ok) failed++; lines.push((ok ? 'ok      ' : 'FEHLER  ') + name + (ok || detail == null ? '' : ': ' + detail)); show(); };
@@ -24,6 +24,7 @@
   const POWER = { number: 0x09, address: 0x20 };
   const DASH = { number: 0x17, address: 0x07 };
   const DOOR = { number: 0x42, address: 0x22 };
+  const DOOR2 = { number: 0x52, address: 0x23 };
   const BRAKES = { number: 0x03, address: 0x03 };
   const AIRBAG = { number: 0x15, address: 0x05 };
 
@@ -69,6 +70,20 @@
     check('Echter Adapter: alles abgelehnt', answers.every((e) => /gesperrt/.test(e.message)), JSON.stringify(answers.map((e) => e.message)));
     eq('Echter Adapter: keine einzige Anfrage ans Auto', [car.sim.requests.length - from, car.sim.work, car.sim.adapted], [0, [], []]);
     check('Auch der innerste Weg ist gesperrt', /gesperrt/.test((await caught(locked._ask([0x14, 0xff, 0x00]))).message));
+    eq('Einzeln freigegeben: nur Löschen, ohne Motor, Lenkung, Bremsen, Airbag und Wegfahrsperre', [Object.keys(RELEASED), Object.keys(RELEASED.clear.units).map(Number).filter((n) => !RULES.clear.includes(n) || [0x01, 0x16, ...NEVER].includes(n))], [['clear'], []]);
+    // Busadressen am echten Golf: Motor 01, Bremsen 03, Airbag 05, Lenkhilfe 09, Wegfahrsperre 14, Lenkradelektronik 2A, Radio 52
+    eq('Freigegeben ist keine Adresse eines gesperrten Steuergeräts', Object.values(RELEASED.clear.units).filter((a, i, all) => [0x01, 0x03, 0x05, 0x09, 0x14, 0x2a, 0x52].includes(a) || all.indexOf(a) !== i), []);
+    eq('Echter Adapter: löscht einen sporadischen Code', await locked.clearCodes(DOOR2).then((d) => [d.before.length, d.after.length]), [1, 0]);
+    eq('Echter Adapter: vorhandener Code ist sofort wieder da', await locked.clearCodes(DOOR).then((d) => [d.before.length, d.after.length]), [1, 1]);
+    eq('Dabei nur dieser eine verändernde Befehl', [changing(car.sim).map((q) => q.request), car.sim.work, car.sim.forbidden], [['14 FF 00', '14 FF 00'], [{ module: 0x52, did: 'gelöscht' }, { module: 0x42, did: 'gelöscht' }], []]);
+    locked.released = RELEASED.clear.shape;
+    eq('Während des Löschens bleibt alles andere zu', (await Promise.all([[0x31, 0xb8, 1, 2], [0x31, 0xb9, 1, 3, 2], [0x14, 0xff, 0x01], [0x32, 0xb8, 1, 2]].map((q) => caught(locked._ask(q))))).map((e) => /gesperrt/.test(e.message)), [true, true, true, true]);
+    locked.released = null;
+    const asked = car.sim.requests.length;
+    const tricks = await Promise.all([[0x42, 0x03], [0x42, 0x09], [0x08, 0x01], [0x09, 0x22], [null, undefined]].map(([number, address]) => caught(locked.clearCodes({ number, address }))));
+    eq('Nummer und Busadresse passen nicht zusammen: abgelehnt, nichts gesendet', [tricks.every((e) => /gesperrt/.test(e.message)), car.sim.requests.length - asked, car.sim.touched.includes(0x03)], [true, 0, false]);
+    const denied2 = await Promise.all([locked.test(DOOR, tapper()), locked.basic(CLIMATE, 1, { control: {} }), locked.writeChannel(DASH, 2, 0), locked.clearCodes({ number: 0x16, address: 0x0c })].map(caught));
+    eq('Stellgliedtest, Einlernen, Service und Lenkradelektronik weiter gesperrt', [denied2.every((e) => /gesperrt/.test(e.message)), changing(car.sim).length], [true, 2]);
     locked.demoEngine('idle');
     eq('Motor der Demo lässt sich über einen echten Adapter nicht schalten', car.sim.opt.running, false);
 
@@ -179,6 +194,34 @@
     deny(car, ENGINE, (q) => q[0] === 0x18 && q[1] === 0x02, 0x12);
     { const u = car.unit(ENGINE); const a = u._answer.bind(u); u._answer = (q) => (q[0] === 0x18 && q[1] === 0 ? [0x58, 0] : a(q)); }
     eq('Codes nur über 18 00 lesbar: geht auch', (await caught(car.work.clearCodes(ENGINE))).result, { before: [], after: [] });
+    // Beim Nachlesen fehlt eine angekündigte Nachricht
+    car = await open();
+    { const real = car.bus._read.bind(car.bus); car.bus._read = async (a, q) => Object.assign(await real(a, q), { missing: q[0] === 0x18 && car.sim.work.length > 0 }); }
+    eq('Neue Liste unvollständig: steht dabei', (await car.work.clearCodes(DOOR2)).partial, true);
+
+    // Störung vor dem Löschbefehl: Dann ist sicher nichts gelöscht, und das steht auch da.
+    car = await open();
+    { const u = car.unit(DOOR); u._answer = () => { throw new Error('nie gefragt'); }; car.bus.locked.add(DOOR.address); }
+    after = await caught(car.work.clearCodes(DOOR));
+    eq('Gestört vor dem Senden: sicher nichts gelöscht', [after.state, /Es wurde nichts verändert/.test(after.message), changing(car.sim)], ['nothing', true, []]);
+    car = await open();
+    { const u = car.unit(DOOR); const run = u._work.bind(u); u._work = (q) => { const a = run(q); queueMicrotask(() => car.sim.unplug()); return a; }; }
+    after = await caught(car.work.clearCodes(DOOR));
+    eq('Verbindung reißt nach dem Senden: unklar', [after.state, /Verbindung zum Adapter/.test(after.message), /nichts verändert/.test(after.message)], ['unknown', true, false]);
+
+    // Steuergeräte, die sich wie am echten Golf verhalten: spät, mit Teilgeräten in eigenen Nachrichten
+    car = await open({ golf: true });
+    const like = [];
+    for (const m of [POWER, DASH, DOOR, { number: 0x46, address: 0x21 }, DOOR2, { number: 0x19, address: 0x1f }]) { const d = await caught(car.work.clearCodes(m)); like.push(d.result ? [d.result.before.length, d.result.after.length] : d.message); }
+    eq('Wie am echten Golf: gelöscht, vorhandene Codes bleiben', [like, car.sim.forbidden], [[[2, 1], [1, 0], [1, 1], [0, 0], [1, 0], [1, 0]], []]);
+
+    // Löschen läuft nach dem Schließen der Seite nicht weiter, also keine Warnung vor einer laufenden Pumpe
+    localStorage.removeItem('obd-vorgang-offen');
+    car = await open();
+    { const u = car.unit(DOOR); const run = u._work.bind(u); u._work = (q) => { marked = WORKSHOP.leftover(); return run(q); }; }
+    let marked = null;
+    await Object.defineProperties(new WorkBus(car.bus), { _simulated: { value: false }, allowed: { value: true } }).clearCodes(DOOR);
+    eq('Löschen setzt keinen Merker', marked, false);
 
     // Merker für das Neuladen, nur bei einem Adapter, der kein Simulator ist. Hier von Hand vorgetäuscht.
     localStorage.removeItem('obd-vorgang-offen');

@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="de">
+<meta charset="utf-8">
+<title>OBD Diagnose: Tests zur Fehlersuche</title>
+<pre id="out">Läuft …</pre>
+<script src="codes.js"></script>
+<script src="vwdata.js"></script>
+<script src="guides.js"></script>
+<script src="obd.js"></script>
+<script src="vw.js"></script>
+<script src="coding.js"></script>
+<script src="workshop.js"></script>
+<script>
+(() => {
+  const { CODES, TYPES, help, details } = GUIDES;
+  const lines = []; let failed = 0;
+  const eq = (name, got, want) => { const ok = JSON.stringify(got) === JSON.stringify(want); if (!ok) failed++; lines.push((ok ? 'ok      ' : 'FEHLER  ') + name + (ok ? '' : `: ${JSON.stringify(got)} statt ${JSON.stringify(want)}`)); };
+  const check = (name, ok) => eq(name, !!ok, true);
+  try {
+    const all = Object.entries(CODES);
+    eq('Die fünf Codes aus dem Golf haben eine eigene Anleitung', ['00924', '01305', '00943', '00109', '16347'].filter((c) => !CODES[c]), []);
+    eq('Jede Anleitung ist vollständig', all.filter(([, g]) => !g.means || g.causes.length < 2 || g.steps.length < 3 || !g.sources.length || g.sources.some((s) => !s.name || !/^https:\/\/\S+$/.test(s.url))).map(([c]) => c), []);
+    eq('Jeder Code hat auch einen Namen', all.filter(([c]) => !VWDATA.describe(0x09, Number(c)).text).map(([c]) => c), []);
+    eq('Jede Fehlerart hat Hinweise', [TYPES.length, TYPES.every((t) => t.causes.length && t.steps.length)], [16, true]);
+    const texts = [];
+    const collect = (x) => { if (typeof x === 'string') { if (!/^https?:/.test(x)) texts.push(x); } else if (x && typeof x === 'object') Object.values(x).forEach(collect); };
+    collect(CODES); collect(TYPES);
+    eq('Sprache: keine Gedankenstriche, keine Ausrufezeichen', texts.filter((t) => /[–—!]| - /.test(t)), []);
+
+    const heat = { code: 943, status: 0x6c }; const lamp = { code: 109, status: 0x6c };
+    eq('Beide Fehler im Spiegel: Hinweis auf die gemeinsame Stelle', [help(0x42, heat, [heat, lamp]).means.length, help(0x42, heat, [heat]).means.length, help(0x42, lamp, [heat, lamp]).means.length], [2, 1, 2]);
+    eq('Anhänger: eigener Schritt und Warnung nur dort', [help(0x69, { code: 16347, status: 0x6e }).care !== '', help(0x76, { code: 16347, status: 0x6e }).care], [true, '']);
+    eq('Beim Motor gelten diese Nummern nicht', help(0x01, { code: 943, status: 0x60 }).own, false);
+    const other = help(0x09, { code: 978, status: 0x2a });
+    eq('Anderer Code: allgemein, sporadisch erklärt', [other.own, other.means.length, other.causes.length > 2, other.sources], [false, 2, true, []]);
+    // Nur dort zum Löschen raten, wo die App es am Auto darf
+    const last = (number, status) => help(number, { code: 65000, status }).steps.slice(-1)[0];
+    eq('Tür: löschen unter Service, Motor und Lenkhilfe: nicht', [last(0x42, 0x6c), last(0x01, 0x6c), last(0x44, 0x6c)].map((t) => [/^Lösche/.test(t), /nicht\.$/.test(t)]), [[true, false], [false, true], [false, true]]);
+    const silly = [];
+    for (const n of [0x01, 0x16, 0x44]) for (let s = 0; s < 16; s++) for (const c of [943, 16347, 65000]) if (help(n, { code: c, status: 0x60 + s }).steps.some((t) => /Lösche den/.test(t))) silly.push([n, s, c]);
+    eq('Kein Rat zum Löschen, wo es gesperrt ist', silly, []);
+
+    const box = details(0x42, heat, [heat, lamp]);
+    const order = box.textContent;
+    check('Warnung steht vor den Schritten', order.indexOf('gelbe Stecker') < order.indexOf('So gehst du vor'));
+    eq('Aufklappen: zu, mit Listen und sicheren Links', [box.open, box.querySelectorAll('ul li').length, box.querySelectorAll('ol li').length, [...box.querySelectorAll('a')].every((a) => a.rel.includes('noreferrer') && a.target === '_blank')], [false, 4, 6, true]);
+  } catch (e) {
+    failed++; lines.push('FEHLER  Abgebrochen: ' + e.stack);
+  }
+  lines.push('', failed ? `${failed} FEHLGESCHLAGEN` : 'Alle Tests bestanden');
+  document.getElementById('out').textContent = lines.join('\n');
+})();
+</script>
+</html>

@@ -28,6 +28,7 @@
     '00003': 'Steuergerät',
     '00059': 'Klemme 30 für die Innenbeleuchtung',
     '00096': 'Motor für Safe-Verriegelung Fahrertür V161',
+    '00109': 'Blinker im linken Außenspiegel L131',
     '00110': 'Blinker im rechten Außenspiegel L132',
     '00120': 'Warn- und Ausstiegsleuchte in der Fahrertür',
     '00149': 'Grundprogrammierung ab Werk nicht abgeschlossen',
@@ -138,6 +139,7 @@
     '00915': 'Fensterheberschalter hinten rechts, in der Fahrertür E55',
     '00919': 'Heckwischermotor V12',
     '00920': 'Beheizbare Außenspiegel',
+    '00924': 'Relais für Scheinwerferreinigung J39',
     '00926': 'Klemme 30',
     '00927': 'Klemme 30 rechts',
     '00928': 'Schließeinheit Tür Fahrerseite F220',
@@ -348,6 +350,7 @@
     '02251': 'Heizgerät verriegelt',
     '02394': 'Standlicht vorn links M1',
     '02395': 'Standlicht vorn rechts M3',
+    '16347': 'Steuergerät: Fehler im eigenen Speicher (EEPROM)',
     '65535': 'Interner Speicherfehler im Steuergerät (vor einem Tausch erst Spannung und Masse prüfen)',
   };
 

@@ -1,6 +1,7 @@
 // Zusatzbereiche: jeder hat hier seinen eigenen Schalter. Ohne Schalter ist die App ein reines Lesegerät.
 // Der Schalter macht einen Bereich nur sichtbar. Ob er am Auto etwas verändern darf, regeln die Sperren
-// WRITE_ENABLED in coding.js und WORK_ENABLED in workshop.js.
+// WRITE_ENABLED in coding.js und WORK_ENABLED in workshop.js. Einzelne Ausnahmen stehen in RELEASED in workshop.js,
+// seit Version 12 das Löschen von Fehlercodes.
 (function (root) {
   'use strict';
 

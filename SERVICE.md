@@ -1,8 +1,8 @@
 # Service am Golf 5 1.9 TDI
 
-Stand 30.12.2026. Auto: Golf 5 (1K), 1.9 TDI BXF, Pumpe-Düse, Motorsteuergerät EDC16U34, Modelljahr 2007, Schaltgetriebe.
+Stand 31.12.2026. Auto: Golf 5 (1K), 1.9 TDI BXF, Pumpe-Düse, Motorsteuergerät EDC16U34, Modelljahr 2007, Schaltgetriebe.
 
-**Alles hier stammt aus Quellen im Netz. Am Auto ist nichts davon geprüft.** Am echten Auto geht nur „Injektoren prüfen“, denn das liest nur. Alles, was etwas verändert, ist dort gesperrt (`WORK_ENABLED` in `workshop.js`) und läuft bisher nur in der Demo.
+**Alles hier stammt aus Quellen im Netz. Am Auto ist nichts davon geprüft.** Am echten Auto gehen „Injektoren prüfen“ und seit Version 12 „Fehlercodes löschen“, das aber nur bei den Steuergeräten in `RELEASED` (`workshop.js`), also ohne Motor und Lenkradelektronik. Dort steht zu jeder Nummer auch die Busadresse, die das Gateway in diesem Golf genannt hat. Passt sie nicht, wird nichts gesendet. In einem anderen Auto kann das Löschen deshalb gesperrt bleiben. Alles andere, was etwas verändert, ist dort gesperrt (`WORK_ENABLED`) und läuft bisher nur in der Demo.
 
 ## Was drin ist
 
@@ -40,9 +40,9 @@ Pumpe und Klappen werden auch beendet, wenn man die Ansicht verlässt, trennt od
 ## Am Auto zuerst prüfen
 
 1. **Injektoren prüfen**, warm und im Leerlauf. Das geht schon jetzt. Stehen in Block 13 vier kleine Werte, die sich fast aufheben, passt die Nummer. Das Ergebnis kopieren, darin stehen auch die rohen Antworten.
-2. Die Steuergeräte auslesen (ohne Bremsen und Airbag), mehrmals mit gleichem Ergebnis. Erst danach darf `WORK_ENABLED` umgestellt werden.
+2. Die Steuergeräte auslesen (ohne Bremsen und Airbag), mehrmals mit gleichem Ergebnis. Am 31.12.2026 mit Version 11 einmal vollständig geklappt. Erst danach darf `WORK_ENABLED` umgestellt werden.
 3. **Service:** Stand lesen und mit dem Tacho vergleichen. Kanäle 2, 40 und 41 vor und nach dem Zurückstellen notieren. Steht Kanal 2 schon auf 0, bietet die App nichts an.
-4. **Fehlercodes:** zuerst bei einem Steuergerät mit einem alten, harmlosen Code.
+4. **Fehlercodes:** zuerst bei einem Steuergerät mit einem harmlosen Code, zum Beispiel Bordnetz mit 00924. Codes, die „momentan vorhanden“ sind, kommen meist sofort wieder.
 5. **Pumpe:** hören, ob sie läuft und ob „Pumpe anhalten“ sie wirklich anhält. Danach das Gleiche mit gesperrtem iPhone.
 6. **Klappen:** nur nach einem Tausch.
 

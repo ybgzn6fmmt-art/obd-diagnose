@@ -36,7 +36,7 @@
     { number: 0x09, addr: 0x20, part: '3C0937049AE', text: 'DEMO ZENTRALELEKTRIK', dtcs: [[978, 0x6a], [985, 0x24]], session: true, late: true, long: true, coding: '85800A2300150000470A00000000000000285D075C0000' },
     { number: 0x15, addr: 0x05, part: '1K0DEMO909AE', text: 'DEMO AIRBAG', dtcs: [[588, 0x24]], session: true },
     { number: 0x17, addr: 0x07, part: '1K0DEMO920AF', text: 'DEMO KOMBIINSTRUMENT', dtcs: [[1314, 0x24]], session: true, coding: '000B0C' },
-    { number: 0x19, addr: 0x1f, part: '1K0DEMO907AG', text: 'DEMO GATEWAY', dtcs: [[1304, 0x24]], gateway: true, long: true, coding: '3F0040060001' },
+    { number: 0x19, addr: 0x1f, part: '1K0DEMO907AG', text: 'DEMO GATEWAY', dtcs: [[1305, 0x24]], gateway: true, long: true, coding: '3F0040060001' },
     { number: 0x42, addr: 0x22, part: '1K0959701AC', text: 'DEMO TUER FAHRER', dtcs: [[928, 0x60]], late: true, coding: '0000B4' },
     { number: 0x44, addr: 0x09, part: '1K0DEMO909AJ', text: 'DEMO LENKHILFE', dtcs: [[778, 0x25]] },
     { number: 0x46, addr: 0x21, part: '1K0959433AK', text: 'DEMO KOMFORTSYSTEM', dtcs: [], session: true, late: true, long: true, coding: '100008002400840C004F01001000' },

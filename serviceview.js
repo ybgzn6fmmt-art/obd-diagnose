@@ -1,12 +1,12 @@
 // Oberfläche des Bereichs „Service“. Lesen geht am Auto. Alles, was etwas verändert, geht nur über WorkBus in workshop.js,
-// und solange WorkBus.allowed false ist, gibt es hier dafür nicht einmal einen Knopf.
+// und solange WorkBus.permits es nicht freigibt, gibt es hier dafür nicht einmal einen Knopf.
 (function (root) {
   'use strict';
 
   // env: wie in codingview.js
   root.SERVICEVIEW = function (env) {
     const S = root.SERVICE;
-    const { WorkBus, RULES, NEVER, WORK_ENABLED } = root.WORKSHOP;
+    const { WorkBus, RULES, RELEASED, NEVER, WORK_ENABLED } = root.WORKSHOP;
     const $ = (id) => document.getElementById(id);
     const RADIO = 0x56; // Nachrüstradio, am Auto hat es nicht geantwortet
     const fresh = () => Object.fromEntries(S.FUNCTIONS.map((f) => [f.id, { message: '', problem: '', note: '', cleared: [] }]));
@@ -149,6 +149,7 @@
       if (!job) return;
       job.control.stop = true;
       if (!job.started) {
+        state[job.f.id].message = 'Abgebrochen.';
         job = null;
         draw();
       } else if (!job.fixed) {
@@ -198,8 +199,9 @@
 
     // ---------- Fehlercodes ----------
 
-    const findUnits = (f) => start(f, {}, async ({ s, bus, control, say }) => {
-      const units = (await env.getModules(bus, say, () => control.stop)).filter((m) => RULES.clear.includes(m.number) && !NEVER.includes(m.number) && m.number !== RADIO);
+    const findUnits = (f) => start(f, {}, async ({ s, bus, worker, control, say }) => {
+      if (bus.engineOnly) throw new Error('Dafür braucht es einen Adapter, der alle Steuergeräte erreicht.');
+      const units = (await env.getModules(bus, say, () => control.stop)).filter((m) => RULES.clear.includes(m.number) && worker.permits('clear', m) && !NEVER.includes(m.number) && m.number !== RADIO);
       if (!units.length) throw new Error('Es hat kein passendes Steuergerät geantwortet. Ist die Zündung an?');
       s.units = units;
       s.module = s.units[0];
@@ -212,6 +214,7 @@
       const res = await bus.readModule(s.module);
       if (!res.codes) throw new Error(res.error || 'Das Steuergerät hat nicht geantwortet.');
       s.codes = res.codes;
+      for (const r of s.cleared) if (r.number === s.module.number) r.unclear = false;
     });
 
     async function clearCodes(f, s) {
@@ -230,20 +233,25 @@
         try {
           done = await worker.clearCodes(now.module);
         } catch (e) {
-          if (e.state === 'unknown') now.cleared.push(record);
+          if (e.state === 'unknown') {
+            now.cleared.push({ ...record, unclear: true });
+            env.onCleared(now.module, null);
+          } else now.codes = record.codes; // nichts passiert, die Liste gilt noch
           throw e;
         }
         now.codes = done.after;
+        env.onCleared(now.module, done.after);
         if (!done.before.length) { now.message = 'Es war kein Code mehr gespeichert.'; return; }
         now.cleared.push({ ...record, codes: done.before });
         now.message = done.after.length
           ? `Gelöscht. ${count(done.after.length, 'Code ist', 'Codes sind')} sofort wieder da, dort besteht die Ursache noch.`
-          : 'Gelöscht. Es steht kein Code mehr im Steuergerät.';
+          : done.partial ? 'Gelöscht. Ein Teil der neuen Liste kam aber nicht an.' : 'Gelöscht. Es steht kein Code mehr im Steuergerät.';
         now.message += ' Schalte die Zündung aus und wieder ein und lies dann noch einmal.';
       });
     }
 
     function codesBody(f, s) {
+      if (!env.session().bus) return [el('p', 'Verbinde dich mit dem Auto oder starte die Demo.')];
       if (!s.units) return [button('Steuergeräte suchen', () => findUnits(f), 'main')];
       const select = el('select');
       select.id = 'service-unit';
@@ -257,7 +265,8 @@
       if (!s.codes.length) return [...out, el('p', `${env.moduleName(s.module)}: Kein Fehlercode gespeichert.`)];
       const rows = s.codes.map((c) => {
         const x = S.explain(s.module.number, c);
-        return box('li', '', el('b', x.code), el('p', x.text), el('p', [x.type, x.state].filter(Boolean).join(', '), 'soft'));
+        const line = box('p', 'soft', x.type ? x.type + ', ' : '', el('span', x.state, x.sporadic ? '' : 'bad'));
+        return box('li', '', el('b', x.code), el('p', x.text), line, root.GUIDES.details(s.module.number, c, s.codes));
       });
       return [...out, box('ul', 'rows', ...rows), button(`Codes löschen: ${env.moduleName(s.module)}`, () => clearCodes(f, s), 'danger')];
     }
@@ -343,8 +352,10 @@
 
     const BODIES = { injektoren: injectorBody, codes: codesBody, service: serviceBody, pumpe: basicBody, klappen: basicBody };
 
-    function locked() {
+    // Ohne f: Ist am Auto noch irgendetwas gesperrt?
+    function locked(f) {
       const { bus } = env.session();
+      if (f && f.id === 'codes' && RELEASED.clear) return false; // welche Steuergeräte, entscheidet findUnits
       return bus ? !new WorkBus(bus).allowed : !WORK_ENABLED;
     }
 
@@ -354,7 +365,7 @@
       const top = el('dl');
       if (f.needs.length) top.append(item('Vorher', ...f.needs.map((t) => el('p', t))));
       const action = el('div', null, 'action');
-      if (f.changes && locked()) action.append(box('div', 'locked', el('b', 'Am Auto noch gesperrt', 'warn'), el('p', 'Zuerst muss das Auslesen an deinem Auto sauber geklappt haben. In der Demo kannst du es ausprobieren.')));
+      if (f.changes && locked(f)) action.append(box('div', 'locked', el('b', 'Am Auto noch gesperrt', 'warn'), el('p', 'Zuerst muss das Löschen von Fehlercodes an deinem Auto sauber geklappt haben. In der Demo kannst du es ausprobieren.')));
       else if (BODIES[f.id]) {
         const content = BODIES[f.id](f, s);
         if (f.changes && alarm) for (const b of content) if (b.localName === 'button') b.disabled = true;
@@ -372,7 +383,7 @@
     function functionRow(f, open) {
       const title = box('span', 'fn-title', el('b', f.name), el('span', f.text, 'soft'));
       if (!f.sure) title.append(el('span', 'Ungeprüft', 'warn'));
-      const badge = f.changes ? (locked() ? 'Gesperrt' : '') : f.id === 'injektoren' ? 'Nur Lesen' : '';
+      const badge = f.changes ? (locked(f) ? 'Gesperrt' : '') : f.id === 'injektoren' ? 'Nur Lesen' : '';
       const row = box('details', 'fn', box('summary', '', title, el('span', badge, 'fn-state')), ...details(f, state[f.id]));
       row.dataset.id = f.id;
       row.open = open;
@@ -384,8 +395,8 @@
       panel.hidden = !job;
       intro.hidden = list.hidden = legend.hidden = !!job;
       intro.replaceChildren(...(locked()
-        ? [el('h3', 'An deinem Auto geht nur das Prüfen'), el('p', '„Injektoren prüfen“ liest nur. Löschen, Zurückstellen, Pumpe und Klappen sind am Auto noch gesperrt und laufen bisher nur in der Demo.')]
-        : [el('h3', 'Demo'), el('p', 'Hier kannst du alles ausprobieren. An deinem Auto geht vorerst nur „Injektoren prüfen“.')]));
+        ? [el('h3', 'Das geht an deinem Auto'), el('p', '„Injektoren prüfen“ liest nur. „Fehlercodes löschen“ geht bei einigen Steuergeräten. Zurückstellen, Pumpe und Klappen sind noch gesperrt und laufen bisher nur in der Demo.')]
+        : [el('h3', 'Demo'), el('p', 'Hier kannst du alles ausprobieren. An deinem Auto gehen vorerst nur „Injektoren prüfen“ und „Fehlercodes löschen“.')]));
       if (job) return;
       const open = new Set([...list.querySelectorAll('details[open]')].map((d) => d.dataset.id));
       list.replaceChildren(...S.TOPICS.flatMap((topic) => [
@@ -412,9 +423,14 @@
     }
 
     // Neu verbunden, das kann ein anderes Auto sein. Der Warnhinweis bleibt, bis der Nutzer ihn schließt.
+    // Am Auto gelöschte Codes bleiben kopierbar, denn nach einem Abbruch beim Löschen muss man neu verbinden.
     function reset() {
       stop();
+      const cleared = state.codes.cleared.filter((r) => !r.demo);
       state = fresh();
+      state.codes.cleared = cleared;
+      const open = cleared.find((r) => r.unclear);
+      if (open) state.codes.problem = `Beim Löschen in „${env.moduleName(open)}“ gab es zuletzt eine Störung. Lies die Codes dort neu aus.`;
       if (alarm && alarm.demo) alarm = null;
     }
 

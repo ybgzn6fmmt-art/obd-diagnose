@@ -10,6 +10,14 @@
   // Absichtlich kein Schalter in der Oberfläche.
   const WORK_ENABLED = false;
 
+  // Einzeln freigegeben, auch solange WORK_ENABLED false ist: nur diese Steuergeräte und nur Befehle in dieser Form.
+  // clear: vom Nutzer am 31.12.2026 verlangt, nachdem sich alle hier am Auto sauber lesen ließen. Ohne Motor, weil dann
+  // die Selbsttests der Abgasanlage von vorn beginnen, und ohne Lenkradelektronik, weil sie zur Lenkung gehört.
+  // units: Nummer und Busadresse, wie das Gateway im Golf sie am 31.12.2026 genannt hat. Nur wenn beides passt, geht etwas hinaus.
+  const RELEASED = {
+    clear: { units: { 0x08: 0x2c, 0x09: 0x20, 0x17: 0x07, 0x19: 0x1f, 0x42: 0x22, 0x46: 0x21, 0x52: 0x23, 0x69: 0x43, 0x76: 0x2d }, shape: /^14FF00$/ },
+  };
+
   // Bremsen, Airbag, Wegfahrsperre und Lenkung kommen in keiner Liste vor, auch nicht zum Löschen.
   const NEVER = [0x03, 0x15, 0x25, 0x44];
 
@@ -86,12 +94,17 @@
     constructor(bus, rules = RULES) {
       this.bus = bus;
       this.rules = rules;
+      this.released = null; // Form der Befehle, die gerade trotz Sperre hinausdürfen
+      this.sent = false; // Ging in diesem Vorgang schon etwas hinaus, das nicht nur liest?
     }
 
     get _simulated() { return !!root.GolfSim && this.bus.elm.transport instanceof root.GolfSim; }
 
-    // Solange WORK_ENABLED false ist, geht hier nur der Simulator durch.
+    // Solange WORK_ENABLED false ist, geht hier nur der Simulator durch, am Auto dazu das aus RELEASED.
     get allowed() { return WORK_ENABLED || this._simulated; }
+
+    // what: Art des Vorgangs, wie in RULES
+    permits(what, { number, address }) { return this.allowed || (number != null && !!RELEASED[what] && RELEASED[what].units[number] === address); }
 
     // Nur in der Demo: Motor 'off', 'idle' (Leerlauf) oder 'normal' (wechselnde Drehzahl). Am echten Auto passiert nichts.
     demoEngine(state) {
@@ -101,11 +114,12 @@
     // ---------- Gemeinsamer Rahmen ----------
 
     // bus.working ist gesetzt, solange etwas läuft. Vorher darf die Verbindung nicht getrennt werden.
-    _run(module, offered, work) {
+    _run(what, module, offered, work) {
       const { bus } = this;
       bus.elm.unsettled(); // hier zählt jede Zeile im Protokoll
-      const result = this._guarded(module, offered, work);
-      const watch = this.allowed && !this._simulated; // in der Demo gibt es nach dem Neuladen kein Auto mehr
+      const result = this._guarded(what, module, offered, work);
+      // Löschen läuft nicht weiter, und in der Demo gibt es nach dem Neuladen kein Auto mehr.
+      const watch = what !== 'clear' && this.permits(what, module) && !this._simulated;
       if (watch) setLeftover(true);
       const end = (clean) => {
         if (watch && clean !== false) setLeftover(false);
@@ -115,21 +129,26 @@
       return result;
     }
 
-    _guarded(module, offered, work) {
+    _guarded(what, module, offered, work) {
       return this.bus._exclusive(async () => {
         const { bus } = this;
         if (bus.engineOnly) throw new WorkError('Dafür braucht es einen Adapter, der alle Steuergeräte erreicht.');
-        if (!this.allowed) throw new WorkError('Das ist am Auto noch gesperrt. Zuerst muss das Auslesen am echten Auto sauber geklappt haben.');
+        if (!this.permits(what, module)) throw new WorkError('Das ist am Auto noch gesperrt.');
         if (!offered || NEVER.includes(module.number)) throw new WorkError('Das bietet die App für dieses Steuergerät nicht an.');
         try {
+          this.sent = false;
+          this.released = this.allowed ? null : RELEASED[what].shape;
           await this._check();
           await openSession(bus, module.address);
           return await work(module.address);
         } catch (e) {
           if (e instanceof WorkError) throw e;
           if (isRefusal(e)) throw new WorkError(refusalText(e.code), { code: e.code, clean: e.clean !== false });
-          throw new WorkError(bus.elm.closed ? 'Die Verbindung zum Adapter ist abgebrochen.' : e.message, { state: 'unknown', clean: e.clean !== false });
+          const text = bus.elm.closed ? 'Die Verbindung zum Adapter ist abgebrochen.' : e.message;
+          if (!this.sent) throw new WorkError(`${text} Es wurde nichts verändert.`);
+          throw new WorkError(text, { state: 'unknown', clean: e.clean !== false });
         } finally {
+          this.released = null;
           if (!bus.elm.closed) await bus._close();
         }
       });
@@ -150,8 +169,10 @@
 
     // Einziger Weg nach draußen. Wiederholt wird nur, wenn das Steuergerät „beschäftigt“ sagt, dann hat es nichts getan.
     async _ask(payload) {
-      if (!this.allowed || !SHAPES.some((s) => s.test(hex(payload)))) throw new WorkError('Dieser Befehl ist gesperrt.');
+      const command = hex(payload);
+      if (!(this.allowed || (this.released && this.released.test(command))) || !SHAPES.some((s) => s.test(command))) throw new WorkError('Dieser Befehl ist gesperrt.');
       for (let i = 0; ; i++) {
+        this.sent = true;
         try {
           return await sendConfirmed(this.bus, payload);
         } catch (e) {
@@ -221,8 +242,8 @@
       try {
         return await work();
       } catch (e) {
-        if (this.bus.elm.closed) throw e;
-        throw new WorkError(e instanceof WorkError ? e.message : text, { state: 'unknown', clean: e.clean !== false });
+        const lost = this.bus.elm.closed ? ' Die Verbindung zum Adapter ist abgebrochen.' : '';
+        throw new WorkError(e instanceof WorkError ? e.message : text + lost, { state: 'unknown', clean: e.clean !== false });
       }
     }
 
@@ -230,14 +251,16 @@
 
     // Liest die Codes vorher und nachher. Lassen sie sich vorher nicht lesen, wird nichts gelöscht.
     clearCodes(module) {
-      return this._run(module, this.rules.clear.includes(module.number), async (address) => {
+      return this._run('clear', module, this.rules.clear.includes(module.number), async (address) => {
         // Manche Steuergeräte kennen nur 18 00, wie beim Auslesen in vw.js
+        let partial = false; // eine angekündigte weitere Nachricht kam nicht
         const read = async () => {
           let answer;
           try { answer = await this.bus._read(address, [0x18, 0x02, 0xff, 0x00]); } catch (e) {
             if (!isRefusal(e)) throw e;
             answer = await this.bus._read(address, [0x18, 0x00, 0xff, 0x00]);
           }
+          partial = !!answer.missing;
           return root.VW.parseCodes(answer);
         };
         const before = await read();
@@ -248,7 +271,7 @@
         const incomplete = 'Das Löschen ist bestätigt, aber die neue Fehlerliste ließ sich nicht lesen.';
         const after = await this._after(incomplete, read);
         if (!after) throw new WorkError(incomplete, { state: 'unknown' });
-        return { before, after };
+        return { before, after, partial };
       });
     }
 
@@ -259,7 +282,7 @@
     // zeigt die App immer das Bauteil, das das Steuergerät gerade selbst nennt.
     // Ergebnis: { reason: 'end' | 'stop' | 'time' | 'refused', parts, clean }
     test(module, { control, onState = () => {} }) {
-      return this._run(module, this.rules.test.includes(module.number), async (address) => control.stop ? { reason: 'stop', parts: [], clean: true } : this._routine(address, TEST, async () => {
+      return this._run('test', module, this.rules.test.includes(module.number), async (address) => control.stop ? { reason: 'stop', parts: [], clean: true } : this._routine(address, TEST, async () => {
         const { clock } = this.bus;
         const parts = [];
         let now = { code: null, value: null, steps: 0 };
@@ -299,7 +322,7 @@
     // Ergebnis: { reason: 'time' | 'stop', fields, clean }
     basic(module, group, { control, onState = () => {} }) {
       const limit = (this.rules.basic[module.number] || {})[group];
-      return this._run(module, !!limit, async (address) => control.stop ? { reason: 'stop', fields: [], clean: true } : this._routine(address, [0x00, group], async () => {
+      return this._run('basic', module, !!limit, async (address) => control.stop ? { reason: 'stop', fields: [], clean: true } : this._routine(address, [0x00, group], async () => {
         const { clock } = this.bus;
         const read = async () => parseFields((await this._state(address, [0x00, group])).slice(4)); // davor ein Status, Bedeutung unbekannt
         let fields = await read();
@@ -321,13 +344,13 @@
 
     readChannel(module, channel) {
       const offered = (this.rules.channels[module.number] || []).includes(channel);
-      return this._run(module, offered, (address) => this._channel(address, channel));
+      return this._run('channels', module, offered, (address) => this._channel(address, channel));
     }
 
     // Speichert nur Werte aus RULES und liest danach neu. Ergebnis: { changed, before, after, clean }
     writeChannel(module, channel, value) {
       const values = (this.rules.adapt[module.number] || {})[channel] || [];
-      return this._run(module, values.includes(value), async (address) => {
+      return this._run('adapt', module, values.includes(value), async (address) => {
         const ident = parseIdent((await this.bus._read(address, [0x1a, 0x9b])).slice(1));
         if (!ident) throw new WorkError('Das Steuergerät nennt keine Werkstattkennung. Es wurde nichts gespeichert.');
         const pair = [value >> 8, value & 255];
@@ -370,5 +393,5 @@
     }
   }
 
-  root.WORKSHOP = { leftover, setLeftover, WORK_ENABLED, NEVER, RULES, SHAPES, TEST_END, WorkBus, WorkError, parseTest, parseChannel, parseFields };
+  root.WORKSHOP = { leftover, setLeftover, WORK_ENABLED, RELEASED, NEVER, RULES, SHAPES, TEST_END, WorkBus, WorkError, parseTest, parseChannel, parseFields };
 })(window);

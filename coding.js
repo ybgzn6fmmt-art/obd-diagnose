@@ -210,6 +210,7 @@
   // Wiederholt denselben Teil mit derselben Nummer, bis er bestätigt ist. Doppelte erkennt das Steuergerät an der Nummer.
   async function sendPart(bus, frame, next, last) {
     const c = bus.channel;
+    let waits = 0;
     for (let i = 0; i < RESENDS; i++) {
       const frames = await (last ? bus._say(frame, c.single ? 2 : 0) : bus._raw(c.tx, frame, 1));
       if (frames.some((f) => f.data[0] === 0xa8)) {
@@ -221,6 +222,11 @@
       if (busy && !last) break;
       const arrived = busy || frames.some((f) => f.data[0] === (0xb0 | next)) || (last && frames.some((f) => f.data[0] >> 4 < 4));
       if (arrived) return frames;
+      // Nicht angenommen, das Steuergerät ist noch mit der vorigen Anfrage beschäftigt. Das zählt nicht als Versuch.
+      if (frames.some((f) => f.data[0] === (0x90 | (frame[0] & 15))) && waits++ < 25) {
+        i--;
+        await bus.clock.sleep(100);
+      }
     }
     throw Object.assign(new Error('Ein Teil der Nachricht wurde nicht bestätigt.'), { kind: 'other' });
   }

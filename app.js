@@ -11,7 +11,7 @@
   const GEARBOX = 0x02;
   const AIRBAG = 0x15;
   const RADIO = 0x56;
-  const VERSION = 11;
+  const VERSION = 12;
 
   let elm = null;
   let connecting = null; // Adapter, mit dem gerade erst das Auto gesucht wird
@@ -796,8 +796,9 @@
           }
           JOURNAL.add(`Ergebnis ${moduleName(m)}, Bus ${hex2(m.address)}: ${partLine(m, res)}; ${res.codes ? `${res.codes.length} Fehler ${res.codes.map((c) => `${c.code}/${hex2(c.status)}`).join(' ')}` : unreadText(m, res)}`);
           if (scan !== job) return; // Verbindung weg: der letzte Versuch zählt nicht als Ergebnis
-          results.push({ module: m, res });
-          $('modules').append(moduleCard(m, res));
+          const card = moduleCard(m, res);
+          results.push({ module: m, res, card });
+          $('modules').append(card);
         };
         for (let i = 0; i < list.length && !job.stop && scan === job; i++) {
           step(`${moduleName(list[i])} wird gelesen, ${i + 1} von ${list.length}`);
@@ -824,11 +825,27 @@
     }
     const rank = ({ module, res }) => (res.codes ? (res.codes.length ? 0 : 2) : res.blocked && module.status !== FAULTY ? 3 : 1);
     results = results.map((r, i) => [r, i]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map(([r]) => r);
-    $('modules').replaceChildren(...results.map(({ module, res }) => moduleCard(module, res)));
-    $('scan-summary').textContent = summary();
+    showResults();
     $('scan-summary').hidden = false;
     $('copy-report').hidden = !results.length;
     $('no-gearbox').hidden = current.engineOnly || scanInfo.stopped || !asked.length || results.some(({ module }) => module.number === GEARBOX);
+  }
+
+  function showResults() {
+    $('modules').replaceChildren(...results.map((r) => r.card)); // dieselben Karten, damit Aufgeklapptes offen bleibt
+    $('scan-summary').textContent = summary();
+  }
+
+  // Im Bereich „Service“ wurden Codes gelöscht. Karte und Bericht zeigen sonst weiter den alten Stand.
+  // codes: neu gelesene Codes, null wenn unklar ist, was jetzt im Steuergerät steht
+  function onCleared(module, codes) {
+    if (!codes && !bus) showError({ text: `Beim Löschen in „${moduleName(module)}“ ging die Verbindung verloren. Verbinde dich neu und lies dort noch einmal aus.`, log: true });
+    const entry = results.find((r) => r.module.number === module.number && r.module.address === module.address);
+    if (!entry || scan) return;
+    const time = new Date().toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
+    entry.res = { ...entry.res, codes, error: codes ? '' : 'Unklar, ob gelöscht wurde. Lies neu aus.', note: codes ? `Gelöscht und neu gelesen um ${time} Uhr.` : '' };
+    entry.card = moduleCard(module, entry.res);
+    showResults();
   }
 
   function summary() {
@@ -884,6 +901,7 @@
     head.append(el('h3', moduleName(m)), status);
     card.append(head, el('p', partLine(m, res), 'soft'));
     card.append(...notes.map((n) => el('p', n)));
+    if (res.note) card.append(el('p', res.note));
     if (m.number === AIRBAG && m.status === FAULTY) card.append(el('p', 'Arbeiten am Airbag gehören in eine Fachwerkstatt.', 'warn'));
     if (faults.length) {
       const ul = el('ul');
@@ -894,7 +912,7 @@
         const line = el('p', null, 'soft');
         if (f.type) line.append(f.type + ', ');
         line.append(el('span', f.state, f.sporadic ? '' : 'bad'));
-        body.append(el('p', f.text), line);
+        body.append(el('p', f.text), line, window.GUIDES.details(m.number, c, faults));
         li.append(el('b', f.code), body);
         ul.append(li);
       }
@@ -909,12 +927,15 @@
     lines.push(summary(), '');
     for (const { module, res } of results) {
       lines.push(moduleName(module), '  ' + partLine(module, res));
+      if (res.note) lines.push('  ' + res.note);
       if (!res.codes) lines.push('  ' + unreadText(module, res));
       else if (!res.codes.length) lines.push('  Keine Fehler');
       else {
         for (const c of res.codes) {
           const f = fault(module, c);
           lines.push(`  ${f.code}: ${f.text}`, `    ${f.type ? f.type + ', ' : ''}${f.state}`);
+          const h = window.GUIDES.help(module.number, c, res.codes);
+          if (h.own) lines.push(`    Mögliche Ursachen: ${h.causes.map((x) => x.replace(/\.$/, '')).join('; ')}`);
         }
       }
       lines.push('');
@@ -1063,7 +1084,7 @@
   // ---------- VW: zuschaltbare Bereiche ----------
 
   const extras = window.EXTRAS.start({
-    session: () => ({ bus, demo, scanning: !!scan }), exclusive, getModules, moduleName, copyText,
+    session: () => ({ bus, demo, scanning: !!scan }), exclusive, getModules, moduleName, copyText, onCleared,
     errorText: (e) => { trouble(`Bereich ${view}`, e); return errorText(e); }, // steht damit auch im Protokoll
   });
 

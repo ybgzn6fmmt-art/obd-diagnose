@@ -10,6 +10,7 @@
 <script src="vwsim.js"></script>
 <script src="coding.js"></script>
 <script src="workshop.js"></script>
+<script src="guides.js"></script>
 <script src="service.js"></script>
 <script src="serviceview.js"></script>
 <script>
@@ -172,10 +173,10 @@
     const q = (s) => view.querySelector(s);
     const session = { bus: null, demo: true, scanning: false };
     let chain = Promise.resolve();
-    let copied = '';
+    let copied = ''; const reported = [];
     const ui = SERVICEVIEW({
       session: () => ({ ...session }), exclusive: (fn) => { const r = chain.then(fn); chain = r.catch(() => {}); return r; }, getModules: (bus, onStep) => bus.modules(onStep),
-      moduleName: (m) => VWDATA.moduleName(m.number), copyText: (t) => { copied = t; }, errorText: OBD.errorText,
+      moduleName: (m) => VWDATA.moduleName(m.number), copyText: (t) => { copied = t; }, errorText: OBD.errorText, onCleared: (m, codes) => { reported.push([m.number, codes && codes.length]); },
     });
     const row = (id) => q(`[data-id=${id}]`);
     const says = (id) => row(id).querySelector('.action').textContent;
@@ -205,18 +206,58 @@
 
     ui.draw();
     eq('Ohne Auto: alle Funktionen, kein Startknopf', [view.querySelectorAll('.fn').length, buttonsOf(q('#service-list')), q('#service-alarm').hidden, panel().hidden], [S.FUNCTIONS.length, [], true, true]);
-    eq('Ohne Auto: vier gesperrt', [...view.querySelectorAll('.locked')].map((x) => x.closest('.fn').dataset.id), ['codes', 'service', 'pumpe', 'klappen']);
+    eq('Ohne Auto: drei gesperrt', [...view.querySelectorAll('.locked')].map((x) => x.closest('.fn').dataset.id), ['service', 'pumpe', 'klappen']);
     check('Quellen als sichere Links', [...view.querySelectorAll('.fn')].every((r) => r.querySelector('a[href^="http"][rel~="noreferrer"]')));
 
     // Echtes Auto: nur das Prüfen der Injektoren
     car = await connect({ asCar: true, running: true, idle: true });
-    eq('Am Auto: nur ein Knopf, vier Mal gesperrt', [buttonsOf(q('#service-list')), [...view.querySelectorAll('.locked')].every((x) => /^Am Auto noch gesperrt/.test(x.textContent)), view.querySelectorAll('.locked').length], [['Injektoren prüfen'], true, 4]);
+    eq('Am Auto: Prüfen und Löschen, drei Mal gesperrt', [buttonsOf(q('#service-list')), [...view.querySelectorAll('.locked')].every((x) => /^Am Auto noch gesperrt/.test(x.textContent)), view.querySelectorAll('.locked').length], [['Injektoren prüfen', 'Steuergeräte suchen'], true, 3]);
     tap(row('injektoren'), 'Injektoren prüfen');
     await idle();
     check('Am Auto: Injektoren geprüft', /Alle vier Zylinder sind unauffällig/.test(says('injektoren')) && /verwandten Motoren/.test(says('injektoren')), says('injektoren'));
     eq('Am Auto: keine einzige verändernde Anfrage', [changing(car.sim), car.sim.work, car.sim.adapted, ...rest(car), car.sim.opt.idle], [[], [], [], [], [], true]);
     tap(row('injektoren'), 'Ergebnis kopieren');
     check('Kopiertes Ergebnis mit Rohwerten, ohne Demo', /Zylinder 4: Unauffällig/.test(copied) && /Letzte Antwort Block 13: 33 0A/.test(copied) && !/DEMO/.test(copied), copied);
+
+    // Echtes Auto: Fehlercodes löschen
+    car = await connect({ asCar: true });
+    tap(row('codes'), 'Steuergeräte suchen');
+    await idle();
+    const names = [...q('#service-unit').options].map((o) => o.textContent);
+    eq('Am Auto: Auswahl ohne Motor und alles Gesperrte', [names.includes('Bordnetz'), names.filter((t) => /Motor|Bremsen|Airbag|Lenk|Wegfahr|Radio/.test(t))], [true, []]);
+    q('#service-unit').value = String(names.indexOf('Tür Fahrerseite'));
+    q('#service-unit').onchange();
+    tap(row('codes'), 'Codes lesen');
+    await idle();
+    check('Fehlersuche unter dem Code', /Mögliche Ursachen/.test(row('codes').querySelector('.guide').textContent));
+    tap(row('codes'), 'Codes löschen');
+    await answer('Codes löschen: Tür Fahrerseite');
+    await idle();
+    eq('Am Auto: gelöscht, sonst nichts verändert', [changing(car.sim), car.sim.work, /Gelöscht/.test(says('codes')), car.sim.forbidden], [['14 FF 00'], [{ module: 0x42, did: 'gelöscht' }], true, []]);
+    eq('Die Liste der Steuergeräte erfährt davon', reported, [[0x42, 1]]);
+    car = await connect({ asCar: true, running: true });
+    tap(row('codes'), 'Steuergeräte suchen');
+    await idle();
+    tap(row('codes'), 'Codes lesen');
+    await idle();
+    tap(row('codes'), 'Codes löschen');
+    await until('Nachfrage', () => dialog().open);
+    tap(dialog(), 'Codes löschen');
+    await idle();
+    eq('Am Auto mit laufendem Motor: nicht gelöscht, erklärt, Liste bleibt', [/Motor läuft/.test(says('codes')), changing(car.sim), row('codes').querySelectorAll('.guide').length > 0], [true, [], true]);
+
+    // Am Auto reißt die Verbindung beim Löschen. Nach dem neuen Verbinden muss das noch dastehen.
+    car = await connect({ asCar: true });
+    tap(row('codes'), 'Steuergeräte suchen');
+    await idle();
+    tap(row('codes'), 'Codes lesen');
+    await idle();
+    { const u = car.sim.modules.find((m) => VWDATA.moduleName(m.number) === q('#service-unit').selectedOptions[0].textContent); const run = u._work.bind(u); u._work = (r) => { const a = run(r); queueMicrotask(() => car.sim.unplug()); return a; }; }
+    tap(row('codes'), 'Codes löschen');
+    await answer('Codes löschen');
+    await until('Fehler', () => /Verbindung/.test(says('codes')));
+    car = await connect({ asCar: true });
+    check('Neu verbunden: Hinweis und gelöschte Codes sind noch da', /gab es zuletzt eine Störung/.test(says('codes')) && buttonsOf(row('codes')).includes('Gelöschte Codes kopieren'), says('codes'));
 
     // Injektoren in der Demo
     car = await connect({ running: true });
@@ -376,7 +417,7 @@
     await until('läuft', () => car.sim.busy.length && /Noch \d+/.test(panel().textContent));
     tap(panel(), 'Pumpe anhalten');
     await idle();
-    eq('Beenden abgelehnt: Warnung, nichts Neues startbar', [q('#service-alarm').hidden, [...q('#service-list').querySelectorAll('button')].filter((b) => !b.disabled).map((b) => b.textContent)], [false, ['Injektoren prüfen']]);
+    eq('Beenden abgelehnt: Warnung, nichts Neues startbar', [q('#service-alarm').hidden, [...q('#service-list').querySelectorAll('button')].filter((b) => !b.disabled).map((b) => b.textContent)], [false, ['Injektoren prüfen', 'Gelöschte Codes kopieren']]); // Kopieren startet nichts
     eq('Ansicht offen: kein zusätzliches Fenster', popup(), null);
     car = await connect();
     eq('Neu verbunden: Warnung bleibt, Ergebnisse sind weg', [q('#service-alarm').hidden, says('pumpe')], [false, 'Pumpe starten']);
@@ -394,7 +435,8 @@
     await until('Fehler', () => /Verbindung/.test(says('codes')));
     copied = '';
     tap(row('codes'), 'Gelöschte Codes kopieren');
-    eq('Adapter weg beim Löschen: unklar, Codes noch kopierbar', [/dann siehst du, ob gelöscht wurde/.test(says('codes')), /P0299/.test(copied), popup()], [true, true, null]);
+    eq('Adapter weg beim Löschen: unklar, Codes noch kopierbar', [/dann siehst du, was noch gespeichert ist/.test(says('codes')), /P0299/.test(copied), popup()], [true, true, null]);
+    eq('Die Liste erfährt: unklar', reported.slice(-1), [[1, null]]);
 
     // Verlassen, und das Beenden scheitert: Die Warnung muss auch in der anderen Ansicht erscheinen.
     car = await connect({ change: (sim) => { const m = unit(sim, 1); const run = m._work.bind(m); m._work = (r) => (r[0] === 0x32 ? 0x22 : run(r)); } });

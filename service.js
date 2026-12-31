@@ -29,7 +29,7 @@
   const MOVE = 'Bauteile laufen lassen';
   const GUIDE = 'Ohne App';
 
-  // changes: verändert etwas und ist deshalb am Auto gesperrt.
+  // changes: verändert etwas und geht am Auto nur, wenn workshop.js es freigibt.
   // sure: Eine Quelle nennt es für den Golf 5 oder genau diesen Motor. steps: Anleitung, stepsTitle: Überschrift dazu
   const FUNCTIONS = [
     {
@@ -49,9 +49,10 @@
       info: [
         'Löschen repariert nichts. Besteht die Ursache weiter, kommt der Code wieder.',
         'Beim Motor beginnen auch die Selbsttests der Abgasanlage von vorn, Prüfbereitschaften genannt. Im Alltag dauert es zwei bis drei Tage, bis sie wieder fertig sind. Lösche deshalb nicht kurz vor der Abgasuntersuchung.',
-        'Bremsen, Airbag, Wegfahrsperre und Lenkung bietet die App nicht an. Diese Fehler sollen sichtbar bleiben.',
+        'Steht bei einem Code „momentan vorhanden“, ist er nach dem Löschen meist sofort wieder da.',
+        'Bremsen, Airbag, Wegfahrsperre und Lenkung bietet die App nicht an. Diese Fehler sollen sichtbar bleiben. An deinem Auto fehlt vorerst auch der Motor.',
       ],
-      unknown: 'Lies die Codes neu aus, dann siehst du, ob gelöscht wurde.',
+      unknown: 'Lies die Codes neu aus, dann siehst du, was noch gespeichert ist.',
       sources: [source('Ross-Tech, Fehlercodes', 'https://mail.register.ross-tech.com/vcds/tour/dtc_screen.php'), source('Ross-Tech, Prüfbereitschaften', 'https://mail.register.ross-tech.com/vcds/tour/readiness.php'),
         source('ecu-werkbank, Löschbefehl', 'https://github.com/dflow81/ecu-werkbank'), source('VW-Selbststudium 315', 'https://www.vag-technique.fr/ext_files/ssp/vw/SSP_315_European_On-Board_Diagnosis.PDF')],
     },

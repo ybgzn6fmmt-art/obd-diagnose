@@ -471,6 +471,7 @@
         m = await this._receive([], this.patient ? 1 : 5);
         if (m && m[0] === first[0]) answer.more.push(m.slice(1));
       }
+      answer.missing = !m;
       return answer;
     }
 
