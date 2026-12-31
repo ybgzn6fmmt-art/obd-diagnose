@@ -45,7 +45,8 @@
   const ADAPT = [0x01, 0x03];
   const TEST_END = 1195; // Mit dieser Bauteilnummer meldet das Steuergerät das Ende des Stellgliedtests.
   const MIN_VOLTS = 11.5;
-  const POLL = 300; // ms zwischen zwei Abfragen. Hält zugleich die Verbindung zum Steuergerät offen.
+  const POLL = 300; // ms zwischen zwei Abfragen. bus._linger() hält dabei die Verbindung zum Steuergerät offen.
+  const PATIENCE = 5; // So oft fragt der Stellgliedtest nach, wenn das Steuergerät auf dem offenen Kanal schweigt.
   const HOLD = 30000; // ms ohne Tippen, dann beendet die App den Stellgliedtest von selbst
   const MOST_STEPS = 200;
 
@@ -71,13 +72,15 @@
     0x11: NOT_OFFERED, 0x12: NOT_OFFERED, 0x31: NOT_OFFERED, 0x22: NOT_NOW, 0x24: NOT_NOW, 0x80: NOT_NOW,
     0x33: 'Das Steuergerät verlangt dafür eine Anmeldung. Die bietet die App nicht an.',
   };
+  const LOST = 'Die Verbindung zum Steuergerät ist abgebrochen. Damit war der Vorgang beendet.';
   const refusalText = (code) => REFUSALS[code] || `Das Steuergerät lehnt ab (Grund ${hex([code])}).`;
 
-  // Satz aus dem Stellgliedtest: 03 03 hi lo FF nennt das Bauteil, 02 Formel a b ist eine Rückmeldung als Messwert.
+  // Satz aus dem Stellgliedtest: Status 03 hi lo FF nennt das Bauteil, 02 Formel a b ist eine Rückmeldung als Messwert.
+  // Am Golf 6 ist der Status 03, der Tacho im Golf 5 meldete 09, bevor der erste Schritt das Bauteil einschaltete.
   function parseTest(d) {
-    if (d[0] === 0x03 && d[1] === 0x03 && d.length >= 4) return { code: d[2] * 256 + d[3] };
-    if (d[0] === 0x02 && d.length >= 4) return { value: { id: d[1], a: d[2], b: d[3] } };
-    return null;
+    if (d.length < 4) return null;
+    if (d[0] === 0x02) return { value: { id: d[1], a: d[2], b: d[3] } };
+    return d[1] === 0x03 ? { code: d[2] * 256 + d[3], waits: d[0] === 0x09 } : null;
   }
 
   // Satz aus der Anpassung: Status, 03, Wert in zwei Byte. 81 noch kein Ergebnis, 82 Ergebnis, 05 gespeichert
@@ -172,13 +175,14 @@
     }
 
     // Einziger Weg nach draußen. Wiederholt wird nur, wenn das Steuergerät „beschäftigt“ sagt, dann hat es nichts getan.
-    async _ask(payload) {
+    // tries: So oft geht dieselbe Nachricht hinaus, wenn keine Bestätigung kommt. Ausgeführt wird sie trotzdem nur einmal.
+    async _ask(payload, tries) {
       const command = hex(payload);
       if (!(this.allowed || (this.released && this.released.test(command))) || !SHAPES.some((s) => s.test(command))) throw new WorkError('Dieser Befehl ist gesperrt.');
       for (let i = 0; ; i++) {
         this.sent = true;
         try {
-          return await sendConfirmed(this.bus, payload);
+          return await sendConfirmed(this.bus, payload, tries);
         } catch (e) {
           if (!isRefusal(e) || e.code !== 0x21 || i === 5) throw e;
           await this.bus.clock.sleep(200);
@@ -187,16 +191,26 @@
     }
 
     // Stand abfragen. Das verändert nichts und darf deshalb auf einem frischen Kanal wiederholt werden.
-    // Hat das Steuergerät die Funktion dabei beendet, lehnt es ab, und der Vorgang hört mit dieser Meldung auf.
-    async _state(address, id) {
+    // Der Tacho am echten Auto hatte die Funktion dann aber beendet und lehnte mit Grund 22 ab.
+    async _state(address, id, tries) {
       for (let i = 0; ; i++) {
         try {
           await openSession(this.bus, address);
-          return await this._ask([0x31, 0xba, ...id]);
+          return await this._ask([0x31, 0xba, ...id], tries);
         } catch (e) {
+          if (isRefusal(e) && this.bus.channel !== this.line) throw new WorkError(LOST, { lost: true });
           if (this.bus.elm.closed || isRefusal(e) || e instanceof WorkError || i === 3) throw e;
           await this._reopen(address);
         }
+      }
+    }
+
+    // Warten, ohne dass das Steuergerät auflegt. Tut es das doch, merkt es die nächste Abfrage.
+    async _pause(ms, room) {
+      try {
+        if (this.bus.channel) await this.bus._linger(ms, room);
+      } catch (e) {
+        if (this.bus.elm.closed || typeof e.kind !== 'string') throw e;
       }
     }
 
@@ -215,6 +229,7 @@
         if (!isRefusal(e) && !(e instanceof WorkError)) e.clean = await this._stop(address, id); // vielleicht doch angelaufen
         throw e;
       }
+      this.line = this.bus.channel; // Nur auf diesem Kanal läuft die Funktion sicher.
       let result;
       try {
         result = await body();
@@ -281,31 +296,41 @@
 
     // ---------- Stellgliedtest ----------
 
-    // control: { next, stop } setzt die Oberfläche. onState({ code, value, steps }) kommt nach jeder Abfrage.
+    // control: { next, stop } setzt die Oberfläche. onState({ code, waits, value, steps }) kommt nach jeder Abfrage.
+    // waits: Das Steuergerät hat das Bauteil genannt, aber noch nicht eingeschaltet.
     // Ob ein Schritt schon das nächste Bauteil bringt oder erst einschaltet, ist je nach Quelle verschieden. Deshalb
     // zeigt die App immer das Bauteil, das das Steuergerät gerade selbst nennt.
-    // Ergebnis: { reason: 'end' | 'stop' | 'time' | 'refused', parts, clean }
+    // Ergebnis: { reason: 'end' | 'stop' | 'time' | 'refused' | 'lost', parts, clean }
     test(module, { control, onState = () => {} }) {
       return this._run('test', module, this.rules.test.includes(module.number), async (address) => control.stop ? { reason: 'stop', parts: [], clean: true } : this._routine(address, TEST, async () => {
         const { clock } = this.bus;
         const parts = [];
-        let now = { code: null, value: null, steps: 0 };
+        let now = { code: null, waits: false, value: null, steps: 0 };
         let since = clock.now();
         for (;;) {
-          const record = parseTest((await this._state(address, TEST)).slice(3));
-          if (record && record.code === TEST_END) return { reason: 'end', parts };
-          if (record && record.code != null && record.code !== now.code) {
-            now = { ...now, code: record.code, value: null };
-            parts.push(record.code);
+          let record;
+          try {
+            record = parseTest((await this._state(address, TEST, PATIENCE)).slice(3));
+          } catch (e) {
+            if (e.lost) return { reason: 'lost', parts };
+            throw e;
           }
-          if (record && record.value) now = { ...now, value: record.value };
+          if (record && record.code === TEST_END) return { reason: 'end', parts };
+          if (record && record.code != null) {
+            if (record.code !== now.code) {
+              now = { ...now, code: record.code, value: null };
+              parts.push(record.code);
+            }
+            now = { ...now, waits: record.waits };
+          }
+          if (record && record.value) now = { ...now, waits: false, value: record.value };
           onState(now);
           if (control.stop) return { reason: 'stop', parts };
           if (clock.now() - since > HOLD || now.steps >= MOST_STEPS) return { reason: 'time', parts };
           if (control.next) {
             control.next = false;
             try {
-              await this._ask([0x31, 0xb9, ...TEST]);
+              await this._ask([0x31, 0xb9, ...TEST], PATIENCE);
             } catch (e) {
               if (isRefusal(e)) return { reason: 'refused', parts };
               if (this.bus.elm.closed || e instanceof WorkError) throw e;
@@ -315,7 +340,7 @@
             since = clock.now();
             continue;
           }
-          await clock.sleep(POLL);
+          await this._pause(POLL);
         }
       }));
     }
@@ -339,7 +364,7 @@
           onState({ fields, left });
           if (control.stop) return { reason: 'stop', fields };
           if (!left) return { reason: 'time', fields };
-          await clock.sleep(POLL);
+          await this._pause(Math.min(POLL, left * 1000), left * 1000);
         }
       }));
     }
@@ -391,7 +416,7 @@
       for (let i = 0; i < 20; i++) {
         result = parseChannel((await this._state(address, ADAPT)).slice(3));
         if (saved ? result.saved : result.ready) break;
-        await this.bus.clock.sleep(100);
+        await this._pause(100);
       }
       return result;
     }

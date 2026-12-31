@@ -18,6 +18,8 @@
   const SHORT = 50; // wenn unklar ist, wie viele Nachrichten kommen
   const LAST = 20;  // nach der letzten Bestätigung, wenn nichts mehr kommen muss
   const SETUP_WAIT = 100;
+  const PING_EVERY = 1100; // ms, spätestens so lange nach der letzten kommt die nächste Nachfrage des Steuergeräts (am Golf 1020)
+  const PING_LATE = 2000;  // ms ohne gehörte Nachfrage, danach hört _linger() am Stück zu
   const FRAME_TIMEOUT = 2500; // muss über zwei langen Hörfenstern liegen
   const POLLS = 40;
   // Unbestätigte Nachrichten kommen im Abstand von 100 ms dreimal. Bei 150 ms zwischen zwei Nachfragen
@@ -316,7 +318,7 @@
         if (params.includes(0xa1)) {
           if (params.lastIndexOf(0xa8) > params.indexOf(0xa1)) throw new ChannelError('Das Steuergerät beendet die Verbindung gleich wieder.');
           // single: Jede Nachricht wird einzeln bestätigt. Der Adapter muss dann nicht auf weitere warten.
-          this.channel = { address, tx, send: 0, receive: 0, session: false, early: [], single: careful && !this.bursts.has(address) };
+          this.channel = { address, tx, send: 0, receive: 0, session: false, early: [], heard: this.clock.now(), asks: false, single: careful && !this.bursts.has(address) };
           return;
         }
         slow = this.useCount;
@@ -367,7 +369,7 @@
           if (d[0] === 0xa3) {
             // Ist schon ein Teil der Antwort da, eilt dessen Bestätigung mehr. Die Rückfrage beantwortet dann _drain().
             if (this.patient && pending.some(isData)) later.push({ data: d });
-            else pending.push(...await this._say(PARAMS_ANSWER, this.patient ? 1 : 0));
+            else pending.push(...await this._present(this.patient ? 1 : 0));
             continue;
           }
           if (kind > 3) continue; // Bestätigungen und Antworten auf Verbindungstests
@@ -425,9 +427,41 @@
       const c = this.channel;
       for (let i = 0; i < 8 && c.early.length; i++) {
         if (c.early.some(isData) || c.early.some((f) => f.data[0] === 0xa8)) await this._receive([], 0);
-        else c.early = c.early.some((f) => f.data[0] === 0xa3) ? await this._say(PARAMS_ANSWER, 0, LAST) : [];
+        else c.early = c.early.some((f) => f.data[0] === 0xa3) ? await this._present(0, LAST) : [];
       }
       c.early = [];
+    }
+
+    // Pause auf dem offenen Kanal. Jede Sekunde fragt das Steuergerät mit A3 nach, ob noch jemand da ist. Der Adapter hört das
+    // nur, solange ein Befehl läuft. Beim einfachen Warten blieb die Frage am echten Tacho offen, nach 7 s brach die Verbindung ab.
+    // Zwischen zwei Befehlen ist der Adapter kurz taub. Im falschen Takt ginge so eine Frage nach der anderen verloren.
+    // Fehlt sie schon zu lange, hört er deshalb am Stück zu, bis sie kommt.
+    // room: Länger als so viele ms soll auch das nicht dauern.
+    async _linger(ms, room = PING_EVERY) {
+      const c = this.channel;
+      const start = this.clock.now();
+      const overdue = start - c.heard > PING_LATE;
+      const end = start + (overdue ? Math.max(ms, Math.min(room, PING_EVERY)) : ms);
+      for (;;) {
+        await this._drain(); // beantwortet, was schon gekommen ist
+        const now = this.clock.now();
+        const missing = overdue && c.heard <= start;
+        if (this.channel !== c) return;
+        if (now >= end || (!missing && now >= start + ms)) {
+          if (missing && !c.asks) c.heard = now; // fragt wohl gar nicht nach
+          return;
+        }
+        // Eigene Nachfrage. Ihre Antwort und dazu die Frage des Steuergeräts: Bei zwei Nachrichten meldet der Adapter sich sofort.
+        const time = Math.max(SHORT, Math.round(missing ? end - now : Math.min(250, start + ms - now)));
+        c.early = await (this.patient ? this._raw(c.tx, [0xa3], 2, time) : this._say([0xa3], 0));
+        if (!c.early.length) await this.clock.sleep(SHORT); // antwortet nicht auf die Nachfrage, dann nicht drängeln
+      }
+    }
+
+    // Antwort auf A3
+    _present(expect, time) {
+      Object.assign(this.channel, { heard: this.clock.now(), asks: true });
+      return this._say(PARAMS_ANSWER, expect, time);
     }
 
     // Sendet eine Anfrage, bis sie angenommen ist. Kommt sie doppelt an, erkennt das Steuergerät es an der Nummer.

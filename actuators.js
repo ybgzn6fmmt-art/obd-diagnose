@@ -1,5 +1,5 @@
 // Stellgliedtest: Bereiche, Bauteile und was die vom Steuergerät gemeldeten Nummern bedeuten.
-// Hier wird nichts gesendet. Alles stammt aus Quellen im Netz, am Auto ist nichts geprüft. Belege: STELLGLIEDTEST.md.
+// Hier wird nichts gesendet. Alles stammt aus Quellen im Netz, am Auto gesehen ist nur der Drehzahlmesser. Belege: STELLGLIEDTEST.md.
 (function (root) {
   'use strict';
 
@@ -22,6 +22,7 @@
   const GOLF6 = source('Werkstatthandbuch Golf 6', MANUAL + 'volkswagen/golf-mk6/vehicle_electrics/electrical_system/wiring/control_units/onboard_supply_control_unitj519/onboard_supply_control_unitj519_final_control_diagnosis/');
   const TOURAN = source('vwtourande.com, Touran ab 2010', 'https://www.vwtourande.com/stellglieddiagnose_bordnetzsteuerger_auml_t_j519_-1642.html');
   const TACHO = source('VCDS-Forum, Golf 5', 'https://forum.vcdspro.de/index.php?/topic/3036-stellglieddiagnose-funktioniert-nicht/');
+  const CODE_LIST = source('vag-hub.com, Liste der Fehlercodes', 'https://www.vag-hub.com/vw-audi-seat-skoda-dtc/');
   const TT = source('tt-eifel.de, Audi TT', 'https://tt-eifel.de/index.php/diagnose/stellglieddiagnose');
   const GONG = source('Bolidenforum, Golf 5', 'https://www.bolidenforum.de/forum/kfz-technik-allgemein/software-und-diagnose/vcds/4831483-vcds-golf-5-tacho-summer-testen-moeglich');
   const HORN = source('VWvortex, Golf 5', 'https://www.vwvortex.com/threads/alarm-horn-checking-golf-mkv.7881730/');
@@ -103,11 +104,17 @@
     part('Heckwischer', open, 'Der Wischer hinten läuft.', [], { codes: ['00919'], care: 'Finger weg vom Wischer.' }),
   ];
 
+  const NEEDLE = 'Der Zeiger fährt aus und bleibt kurz stehen.';
   const DASH_PARTS = [
-    part('Zeiger', golf, 'Die Zeiger fahren aus und bleiben kurz stehen.', [TACHO, TT]),
+    // Die Nummer 00662 kam am 31.12.2026 vom echten Tacho, dabei bewegte sich die Drehzahlnadel. Die übrigen Nummern
+    // stehen in derselben Fehlercodeliste direkt daneben, im Test gesehen hat sie noch niemand.
+    part('Drehzahlmesser', golf, 'Die Drehzahlnadel fährt aus und bleibt kurz stehen.', [TACHO, CODE_LIST, TT], { codes: ['00662'], note: 'An einem Golf 5 von 2006 kam er als Erstes dran.' }),
+    part('Geschwindigkeitsanzeige', golf, NEEDLE, [TACHO, CODE_LIST, TT], { codes: ['00663'] }),
+    part('Tankanzeige', golf, NEEDLE, [TACHO, CODE_LIST, TT], { codes: ['00664'] }),
+    part('Temperaturanzeige', golf, NEEDLE, [TACHO, CODE_LIST, TT], { codes: ['00661'] }),
     part('Kontrolllampen', golf, 'Die Lampen im Tacho leuchten.', [TACHO], { note: 'Nicht jede Lampe kommt dran. Fehlt eine, ist sie nicht gleich kaputt.' }),
-    part('Gong', golf, 'Ein Ton in Abständen.', [GONG, TT], { note: EXCERPT }),
-    part('Gurtwarnlampe', related('Audi TT'), 'Die Lampe leuchtet.', [TT]),
+    part('Gong', golf, 'Ein Ton in Abständen.', [GONG, CODE_LIST, TT], { codes: ['00666'], note: EXCERPT }),
+    part('Gurtwarnlampe', related('Audi TT'), 'Die Lampe leuchtet.', [TT, CODE_LIST], { codes: ['00665'] }),
     part('Anzeige in der Mitte', related('Audi TT'), 'Alle Punkte der Anzeige sind an.', [TT]),
     part('Beleuchtung', related('Audi TT'), 'Das Licht im Tacho wird langsam heller oder dunkler.', [TT]),
   ];
@@ -230,16 +237,22 @@
 
   // Ein Eintrag je gemeldetem Bauteil. s ist der Stand aus WorkBus.test.
   function track(entries, s) {
-    if (s.code != null && (!entries.length || entries[entries.length - 1].code !== s.code)) entries.push({ code: s.code, value: null, taps: 0, answer: '' });
-    if (entries.length && s.value) entries[entries.length - 1].value = s.value;
+    if (s.code != null && (!entries.length || entries[entries.length - 1].code !== s.code)) entries.push({ code: s.code, waits: false, value: null, taps: 0, answer: '' });
+    if (!entries.length) return;
+    const entry = entries[entries.length - 1];
+    entry.waits = !!s.waits;
+    if (s.value) entry.value = s.value;
   }
+
+  // Rückmeldungen ohne bekannte Umrechnung, wie die 37 vom Tacho, sagen dem Nutzer nichts. Im Ergebnis stehen sie trotzdem.
+  const readable = (value) => !!value && root.VWDATA.blockValue(value.id, value.a, value.b).number !== null;
 
   function valueText({ id, a, b }) {
     const v = root.VWDATA.blockValue(id, a, b);
     return [v.text, v.unit].filter(Boolean).join(' ');
   }
 
-  // run: { area, date, demo, part, entries, reason, cause, message, clean }
+  // run: { area, date, demo, part, entries, reason, cause, message, code, clean }. code: Grund einer Ablehnung
   const CAUSES = {
     user: 'Du hast den Test beendet.',
     leave: 'Der Test wurde beendet, weil du den Bereich verlassen hast.',
@@ -249,6 +262,7 @@
     end: 'Das Steuergerät ist mit allen Bauteilen durch.',
     time: 'Die App hat den Test beendet, weil 30 Sekunden lang niemand auf „Weiter“ getippt hat.',
     refused: 'Das Steuergerät hat „Weiter“ abgelehnt. Damit ist der Test zu Ende. Das heißt nicht, dass etwas kaputt ist.',
+    lost: 'Die Verbindung zum Steuergerät ist mitten im Test abgebrochen. Damit ist der Test zu Ende. Das heißt nicht, dass etwas kaputt ist. Du kannst ihn gleich noch einmal starten.',
   };
   const ending = (run) => ENDINGS[run.reason] || (run.reason === 'stop' ? CAUSES[run.cause] : run.message);
 
@@ -261,6 +275,7 @@
     const lines = ['OBD Diagnose: Stellgliedtest', run.date.toLocaleString('de-DE')];
     if (run.demo) lines.push('DEMO, alle Werte sind erfunden');
     lines.push(`Steuergerät: ${unit.join(', ')}`, `Ende: ${ending(run)}`);
+    if (run.code) lines.push(`Abgelehnt mit Grund ${run.code.toString(16).toUpperCase().padStart(2, '0')}`);
     if (!run.clean) lines.push(`Schalte die Zündung aus. ${UNCLEAR}`);
     lines.push('');
     entries.forEach((e, i) => {
@@ -273,5 +288,5 @@
     return lines.join('\n') + '\n';
   }
 
-  root.ACTUATORS = { AREAS, BEFORE, WARNING, ANSWERS, UNCLEAR, NO_FAULT, identify, track, valueText, ending, report };
+  root.ACTUATORS = { AREAS, BEFORE, WARNING, ANSWERS, UNCLEAR, NO_FAULT, identify, track, valueText, readable, ending, report };
 })(window);

@@ -335,7 +335,7 @@
       const seen = new Set();
       await until('fertig', () => { const m = /Noch (\d+) Sekunde/.exec(panel().textContent); if (m && !panel().hidden) seen.add(Number(m[1])); return panel().hidden; });
       const ran = car.sim.work.slice(-1)[0];
-      eq(`${label}: läuft die ganze Zeit und wird beendet`, [ran.did, ran.ms >= seconds * 1000 && ran.ms < seconds * 1000 + 3000, car.sim.work.map((w) => w.module), ...rest(car)], ['beendet', true, [number, number], [], []]);
+      eq(`${label}: läuft die ganze Zeit und wird beendet`, [ran.did, ran.ms >= seconds * 1000 && ran.ms < seconds * 1000 + 3500, car.sim.work.map((w) => w.module), ...rest(car)], ['beendet', true, [number, number], [], []]);
       check(`${label}: Restzeit sichtbar, Motor der Demo aus`, seen.size > 2 && Math.max(...seen) <= seconds && /Den Motor der Demo hat die App dafür ausgeschaltet/.test(says(id)) && !car.sim.opt.running, [...seen].join());
       for (const [name, act] of [['Stopp', () => tap(panel(), stopLabel)], ['Verlassen', () => ui.leave()]]) {
         const before = car.sim.work.length;

@@ -11,7 +11,7 @@
   const GEARBOX = 0x02;
   const AIRBAG = 0x15;
   const RADIO = 0x56;
-  const VERSION = 13;
+  const VERSION = 14;
 
   let elm = null;
   let connecting = null; // Adapter, mit dem gerade erst das Auto gesucht wird

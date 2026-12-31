@@ -7,7 +7,7 @@
   //   session()  → { bus, demo, scanning }, bus ist null ohne Verbindung
   //   exclusive(fn), getModules(bus, onStep, stopped), moduleName(module), copyText(text, button), errorText(e)
   root.ACTUATORVIEW = function (env) {
-    const { BEFORE, WARNING, ANSWERS, UNCLEAR, NO_FAULT, identify, track, valueText, ending, report } = root.ACTUATORS;
+    const { BEFORE, WARNING, ANSWERS, UNCLEAR, NO_FAULT, identify, track, valueText, readable, ending, report } = root.ACTUATORS;
     const { WorkBus, RULES, RELEASED } = root.WORKSHOP;
     const areas = root.ACTUATORS.AREAS.filter((a) => RULES.test.includes(a.number));
     const box = document.getElementById('actuators');
@@ -135,6 +135,7 @@
         // Wer vor dem Start abbricht, soll keine Meldung aus den Prüfungen davor sehen.
         const early = control.stop && !current.started && e.state === 'nothing' && run.clean;
         run.reason = early ? 'stop' : 'error';
+        if (typeof e.code === 'number') run.code = e.code;
         run.message = env.errorText(e) + (e.code ? ' Das heißt nicht, dass etwas kaputt ist.' : '');
       }
       if (!run.clean) alarm();
@@ -287,13 +288,15 @@
       set(live.name, known ? known.name || 'Name unbekannt' : started ? 'Noch kein Bauteil' : 'Noch nichts, der Test wird vorbereitet');
       set(live.number, known ? `Nummer ${known.number}${known.p ? `, als Fehlercode ${known.p}` : ''}` : '');
       set(live.look, !known ? '' : known.part ? `Achte darauf: ${known.part.look}` : 'Achte auf Geräusche, Licht und Bewegung.');
-      set(live.value, entry && entry.value ? `Rückmeldung: ${valueText(entry.value)}` : '');
+      set(live.value, entry && readable(entry.value) ? `Rückmeldung: ${valueText(entry.value)}` : '');
       set(live.phase, control.stop ? 'Der Test wird beendet …'
         : !started ? 'Die App prüft zuerst, ob der Motor aus ist und die Batterie genug Spannung hat.'
           : job.steps < job.taps ? 'Das Steuergerät schaltet weiter …'
             : !entry ? 'Tippe auf „Weiter“.'
-              : !entry.taps ? 'Vielleicht arbeitet es schon. Wenn nicht, tippe auf „Weiter“. Das schaltet es ein oder geht zum nächsten Bauteil.'
-                : 'Nach „Weiter“ kam kein neuer Name. Vermutlich ist dieses Bauteil jetzt eingeschaltet.');
+              : entry.waits ? 'Es ist noch nicht eingeschaltet. Tippe auf „Weiter“ und achte darauf, was passiert.'
+                : entry.value && entry.taps ? 'Es ist eingeschaltet. „Weiter“ geht zum nächsten Bauteil.'
+                  : !entry.taps ? 'Vielleicht arbeitet es schon. Wenn nicht, tippe auf „Weiter“. Das schaltet es ein oder geht zum nächsten Bauteil.'
+                    : 'Nach „Weiter“ kam kein neuer Name. Vermutlich ist dieses Bauteil jetzt eingeschaltet.');
       live.next.disabled = !started || control.stop || job.steps < job.taps;
       live.stop.disabled = control.stop;
       live.question.hidden = !entry;
@@ -309,7 +312,7 @@
       if (run.entries.length) {
         const rows = run.entries.map((e) => {
           const { number, p, name } = identify(run.area, e.code);
-          const more = [p && `Fehlercode ${p}`, e.answer || 'Keine Antwort', e.value && `Rückmeldung ${valueText(e.value)}`].filter(Boolean).join(', ');
+          const more = [p && `Fehlercode ${p}`, e.answer || 'Keine Antwort', readable(e.value) && `Rückmeldung ${valueText(e.value)}`].filter(Boolean).join(', ');
           return wrap('li', null, el('b', number), wrap('div', null, el('p', name || 'Name unbekannt'), el('p', more, 'soft')));
         });
         nodes.push(wrap('div', 'module', el('p', run.part ? `Teilenummer ${run.part}` : 'Teilenummer unbekannt', 'soft'), wrap('ul', null, ...rows)));

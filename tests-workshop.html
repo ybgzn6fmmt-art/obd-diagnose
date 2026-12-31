@@ -102,7 +102,7 @@
     const tacho = tapper();
     const during = []; const clearing = [];
     const swept = await work.test(DASH, { control: tacho.control, onState: (s) => { during.push(WORKSHOP.leftover()); clearing.push(caught(work._ask([0x14, 0xff, 0x00]))); tacho.onState(s); } });
-    eq('Echter Adapter: Stellgliedtest am Tacho läuft bis zum Ende', [swept, car.sim.busy, car.sim.forbidden], [{ reason: 'end', parts: [1501, 1502], clean: true }, [], []]);
+    eq('Echter Adapter: Stellgliedtest am Tacho läuft bis zum Ende', [swept, car.sim.busy, car.sim.forbidden], [{ reason: 'end', parts: [662, 663, 664, 666], clean: true }, [], []]);
     eq('Dabei nur die Befehle für den Stellgliedtest und nur an den Tacho', [[...new Set(changing(car.sim).map((r) => r.request))].sort(), changing(car.sim).filter((r) => r.module !== 0x17), car.sim.work.map((w) => w.did)], [['31 B8 01 02', '31 B9 01 02', '31 BA 01 02', '32 B8 01 02'], [], ['gestartet', 'beendet']]);
     eq('Merker: gesetzt, solange der Tacho testet, danach weg', [during.length > 1 && during.every(Boolean), WORKSHOP.leftover()], [true, false]);
     eq('Löschen mitten im Stellgliedtest: abgelehnt', [clearing.length > 1, (await Promise.all(clearing)).every((e) => /gesperrt/.test(e.message)), car.unit(DASH).dtcs.length], [true, true, 1]);
@@ -156,12 +156,59 @@
       const bus = new VwBus(elm, car.sim.clock);
       await bus.start();
       const { clock } = car.sim; let naps = 0;
-      bus.clock = { now: clock.now, sleep: (ms) => clock.sleep(ms === 300 && !naps++ ? 11 * 60000 : ms) };
+      const linger = bus._linger.bind(bus);
+      bus._linger = (ms) => (naps++ ? linger(ms) : clock.sleep(11 * 60000));
       const since = car.sim.commands.length;
       const slept = await caught(new WorkBus(bus).test(DASH, { control: {} }));
       const plain = car.sim.commands.slice(since).filter((x) => /^(..)?[0-9A-F]{0,4}3[12]B[89A]0102/.test(x) && !/^1/.test(x));
       eq('Elf Minuten Stillstand im Test: neu eingestellt, beendet, nichts im falschen Format', [naps > 0, elm.naps, (slept.result || slept).clean, plain, car.sim.busy], [true, 1, true, [], []]);
       WORKSHOP.setLeftover(false);
+    }
+
+    // Der Ablauf vom 31.12.2026: Der Tacho fragt jede Sekunde nach und legt ohne Antwort nach knapp 7 Sekunden auf.
+    {
+      // Tippt erst nach der angegebenen Zeit auf „Weiter“ und bleibt so lange bei jedem Stand.
+      const slowly = (sim, wait, most = 99) => {
+        const control = { next: false, stop: false }; const seen = []; let since = sim.time; let steps = -1;
+        return { control, seen, onState: (s) => {
+          if (s.steps !== steps) { steps = s.steps; since = sim.time; }
+          const now = [s.code, s.waits, !!s.value].join();
+          if (seen[seen.length - 1] !== now) seen.push(now);
+          if (sim.time - since > wait) { if (steps < most) control.next = true; else control.stop = true; }
+        } };
+      };
+      const wait = async (mode, make, options = {}) => {
+        car = await open({ golf: true, ...options });
+        const w = mode === 'echt' ? await behind(car.sim) : car.work;
+        const tap = slowly(car.sim, 8000);
+        const r = await caught(make(w, tap));
+        return [r.result ? r.result.reason : r.message, r.result && r.result.parts, r.clean !== false && (!r.result || r.result.clean), car.sim.stats.unheard, car.sim.busy, tap.seen];
+      };
+      const all = [662, 663, 664, 666];
+      const shown = ['662,true,false', '662,false,true', '663,true,false', '663,false,true', '664,true,false', '664,false,false', '666,true,false', '666,false,false'];
+      eq('Tacho wie am echten Auto, 8 Sekunden je Schritt: läuft bis zum Ende', await wait('echt', (w, t) => w.test(DASH, t)), ['end', all, true, 0, [], shown]);
+      eq('Dasselbe mit einem einfachen Adapter', await wait('demo', (w, t) => w.test(DASH, t), { stn: false }), ['end', all, true, 0, [], shown]);
+      const rough = [];
+      for (let seed = 1; seed <= 12; seed++) rough.push(await wait('echt', (w, t) => w.test(DASH, t), { drop: 0.01, seed }));
+      eq('Jede hundertste Nachricht verloren: endet immer sauber, nie mit einer falschen Ablehnung', rough.filter(([reason, , clean, , busy]) => !['end', 'lost'].includes(reason) || !clean || busy.length), []);
+      check('Dabei läuft der Test meistens trotzdem durch', rough.filter(([reason]) => reason === 'end').length > 6, rough.map(([reason]) => reason).join());
+      // So war es in Version 13: einfach nur warten.
+      const deaf = (w) => { w.bus._linger = (ms) => w.bus.clock.sleep(ms); return w; };
+      const old = await wait('echt', (w, t) => deaf(w).test(DASH, t));
+      eq('Ohne Zuhören in der Pause bricht es ab wie am echten Auto, jetzt mit der richtigen Meldung', old, ['lost', [662], true, 1, [], ['662,true,false']]);
+      // Er schweigt nur eine Weile, legt aber nicht auf: Der Test geht auf demselben Kanal weiter.
+      car = await open({ golf: true });
+      const w = await behind(car.sim);
+      const raw = w.bus._raw.bind(w.bus); let quiet = null; let opened = 0;
+      w.bus._raw = async (id, b, ...rest) => {
+        if (id === 0x200) opened++;
+        if (b[3] === 0x31 && b[4] === 0xba && quiet === null && car.sim.requests.filter((r) => r.request.startsWith('31 B9')).length) { quiet = car.sim.clock.now() + 1500; opened = 0; }
+        if (quiet && car.sim.clock.now() < quiet) { await car.sim.clock.sleep(800); return []; }
+        return raw(id, b, ...rest);
+      };
+      const tap = slowly(car.sim, 1000, 2);
+      const hushed = await w.test(DASH, tap);
+      eq('Kurzes Schweigen: wartet auf demselben Kanal, der Test geht weiter', [hushed.reason, hushed.parts, hushed.clean, opened, car.sim.busy], ['stop', [662, 663], true, 0, []]);
     }
 
     car = await open();
@@ -189,7 +236,8 @@
 
     // ---------- Stellgliedtest ----------
 
-    eq('Sätze lesen', [parseTest([3, 3, 8, 0x8c, 255]), parseTest([2, 0x21, 0x64, 0x64]), parseTest([0x81]), parseTest([])], [{ code: 2188 }, { value: { id: 33, a: 100, b: 100 } }, null, null]);
+    eq('Sätze lesen', [parseTest([3, 3, 8, 0x8c, 255]), parseTest([2, 0x21, 0x64, 0x64]), parseTest([0x81]), parseTest([])], [{ code: 2188, waits: false }, { value: { id: 33, a: 100, b: 100 } }, null, null]);
+    eq('Sätze vom echten Tacho', [parseTest([9, 3, 2, 0x96, 255]), parseTest([2, 0x25, 0, 0])], [{ code: 662, waits: true }, { value: { id: 37, a: 0, b: 0 } }]);
     for (const testSteps of [2, 1]) {
       car = await open({ testSteps });
       const tap = tapper();

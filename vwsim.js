@@ -52,7 +52,7 @@
     0x01: { parts: [[1265], [1262], [0x3103], [1266]], groups: { 35: [[6, 100, 120], [47, 1, 128], [37, 0, 0], [37, 0, 0]] } },
     0x08: { parts: [[1809, [23, 100, 128]], [716, [23, 100, 200]], [1272], [1273]], groups: { 1: [[37, 0, 1], [37, 0, 0], [37, 0, 0], [37, 0, 0]] } },
     0x09: { parts: [[153], [1259], [1500]] },
-    0x17: { parts: [[1501], [1502]], channels: { 2: 1, 40: 118, 41: 212, 42: 150, 43: 150, 44: 365, 45: 1, 46: 0, 47: 0, 48: 0, 49: 0 } },
+    0x17: { parts: [[662, [37, 0, 0]], [663, [37, 0, 0]], [664], [666]], channels: { 2: 1, 40: 118, 41: 212, 42: 150, 43: 150, 44: 365, 45: 1, 46: 0, 47: 0, 48: 0, 49: 0 } },
     0x42: { parts: [[2188, [33, 100, 100]], [1482]] },
     0x46: { parts: [[1134]] },
   };
@@ -66,6 +66,9 @@
     0x17: { tx: 0x751, think: 350 }, 0x19: { tx: 0x32e }, 0x42: { tx: 0x310 }, 0x44: { tx: 0x7a8 }, 0x46: { tx: 0x328, sub: 'DEMO SIGNALHORN', wait: 20 }, 0x52: { tx: 0x312 },
   };
   const PING = 1000; // ms, so oft fragen die Steuergeräte dort von sich aus nach, ob noch jemand da ist
+  // Der Tacho war nach knapp 7 Sekunden ohne eine Antwort darauf still, ohne sich zu verabschieden.
+  // Die Zahl ist daraus geschlossen. Für die anderen Steuergeräte gilt sie hier nur aus Vorsicht.
+  const MOST_MISSED = 6;
 
   // Nur im Verzeichnis des Gateways: nicht verbaut (Status 0), nicht erreichbar, und die Eigenheit,
   // dass die Nummern 00 und 04 mit der Adresse 13 gemeldet werden, obwohl es sie nicht gibt.
@@ -121,7 +124,7 @@
         if (ch.state === 'setup') {
           Object.assign(ch, {
             state: 'open', rxSeq: 0, txSeq: 0, block: Math.min(15, Math.max(1, d[1])), t1: timing(d[2]) || 100, gap: timing(d[4]),
-            input: [], out: [], sending: null, session: false, due: 0,
+            input: [], out: [], sending: null, session: false, due: 0, missed: 0,
           });
           if (this.sim.opt.golf) ch.ping = this._after(PING, () => this._ping());
         }
@@ -140,14 +143,20 @@
         }
         return;
       }
+      if (op === 0xa1) { ch.missed = 0; return; }
       if (op === 0xa4 && d.length === 1) { ch.input = []; return; }
       const kind = op >> 4;
       if (kind === 0xb || kind === 0x9) this._ack(kind, op & 15);
       else if (kind <= 3) this._data(kind, op & 15, d.slice(1));
     }
 
-    // Bleibt die Antwort aus, fragte der Motor am echten Auto einfach eine Sekunde später wieder, der Kanal blieb offen.
+    // Bleibt die Antwort einmal aus, fragte der Motor am echten Auto einfach eine Sekunde später wieder.
     _ping() {
+      if (this.ch.missed++ >= MOST_MISSED) {
+        this.sim.stats.unheard++;
+        this._close(false);
+        return;
+      }
       this._send([0xa3]);
       this.ch.ping = this._after(PING, () => this._ping());
     }
@@ -184,13 +193,14 @@
       ch.input = [];
       if (!complete) { this.sim.stats.badLength++; return; }
       this.sim.requests.push({ module: this.number, request: request.map((b) => hex(b)).join(' ') });
+      const think = request[0] === 0x31 || request[0] === 0x32 ? 14 : this.think; // im Stellgliedtest antwortete der echte Tacho sofort
       const slow = this.sim.opt.pending.includes(this.number) && (request[0] === 0x18 || request[0] === 0x1a);
       if (slow) this._after(22, () => this._queue([0x7f, request[0], 0x78]));
       if (this.sim.opt.golf && this.sim.opt.pingFirst && ch.ping) {
         ch.ping.dead = true;
-        this._after(this.think - 2, () => this._ping());
+        this._after(think - 2, () => this._ping());
       }
-      this._after(slow ? 380 : this.think, () => {
+      this._after(slow ? 380 : think, () => {
         const parts = this._parts(this._answer(request));
         ch.due = parts.length - 1;
         this._queue(parts[0], ch.due > 0);
@@ -287,7 +297,11 @@
         this.sim.forbidden.push({ module: this.number, request: q.map((b) => hex(b)).join(' ') });
         return refuse(0x11);
       }
-      if (sid === 0x10) { this.ch.session = true; return [0x50, 0x89]; }
+      if (sid === 0x10) {
+        this.ch.session = true;
+        if (this.sim.opt.golf && this.routine) this.routine.over = true;
+        return [0x50, 0x89];
+      }
       if (sid !== 0x1a && sid !== 0x18 && sid !== 0x21) return refuse(0x11);
       if (sid === 0x1a && this.noIdent) return refuse(0x11);
       if (sid === 0x1a && p === 0x9f && this.gateway) return this.sim.opt.gatewayList ? this._list() : refuse(0x12);
@@ -330,7 +344,8 @@
     }
 
     // Dienste 14, 31 und 32. Liefert die Antwort oder den Ablehnungsgrund als Zahl.
-    // Eine laufende Funktion endet nur mit 32 B8, nicht mit dem Kanal: Vom echten Auto ist nichts anderes belegt.
+    // Eine laufende Funktion endet mit 32 B8. Mit { golf: true } endet sie auch mit einer neuen Sitzung (over): So war es am
+    // echten Tacho, der danach 31 BA mit Grund 22 ablehnte und 32 B8 trotzdem annahm.
     _work(q) {
       const { sim } = this;
       const [sid, step, f1, f2, ...data] = q;
@@ -359,7 +374,7 @@
         sim.work.push({ module: this.number, did: 'gestartet', kind });
         return ok();
       }
-      if (!same) return 0x22;
+      if (!same || r.over) return 0x22;
       if (step === 0xba) return ok(...this._workState(r));
       if (step === 0xb9) return this._workStep(r, data) || ok();
       if (step === 0xbb && kind === 'adapt' && data.length === 8) {
@@ -404,7 +419,8 @@
           r.named = r.i;
           return [0x03, 0x03, code >> 8, code & 255, 0xff];
         }
-        return r.on && back ? [0x02, ...back] : [0x03, 0x03, code >> 8, code & 255, 0xff];
+        // Der echte Tacho nannte sein Bauteil mit Status 09, solange es noch nicht eingeschaltet war.
+        return r.on && back ? [0x02, ...back] : [this.number === 0x17 && !r.on ? 0x09 : 0x03, 0x03, code >> 8, code & 255, 0xff];
       }
       if (r.kind === 'basic') return [r.on ? 0x06 : 0x04, ...this.groups[r.f2].flat()];
       if (r.channel === null || r.asked++ < 1) return [0x81]; // das Ergebnis dauert einen Moment
@@ -471,7 +487,7 @@
       this.touched = [];    // jede Adresse, an die ein Verbindungsaufbau ging
       this.frames = [];     // Busmitschnitt, begrenzt
       this.commands = [];   // Befehle an den Adapter, begrenzt
-      this.stats = { repeats: 0, closedByModule: 0, idleClosed: 0, setupExpired: 0, sequenceErrors: 0, badLength: 0, unclosed: 0, busy: 0, stopped: 0, missed: 0, hangs: 0, woken: 0, naps: 0, flow: 0, padded: 0 };
+      this.stats = { repeats: 0, closedByModule: 0, idleClosed: 0, setupExpired: 0, sequenceErrors: 0, badLength: 0, unclosed: 0, busy: 0, stopped: 0, missed: 0, unheard: 0, hangs: 0, woken: 0, naps: 0, flow: 0, padded: 0 };
       this.lastInput = 0;
       this.time = 0;        // Uhr des Busses
       this.events = [];

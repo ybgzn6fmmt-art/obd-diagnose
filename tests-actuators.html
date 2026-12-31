@@ -57,6 +57,7 @@
     eq('Motor: alte Zählung ab 16384', [identify(areaOf(1), 16787).p, name(1, 16787), name(1, 19556)], ['P0403', 'Abgasrückführung, Ventil N18', 'Saugrohrklappe V157']);
     eq('Unbekannt bleibt unbekannt, auch wenn der Fehlercode einen Text hat', [identify(areaOf(1), 0x0401), identify(areaOf(9), 1500), identify(areaOf(0x42), 2188)].map((i) => [i.number, i.p, i.name, i.part]), [['01025', 'P0401', null, null], ['01500', '', null, null], ['02188', '', null, null]]);
     eq('Namen aus der VW-Liste', [name(9, 153), name(8, 716), name(0x46, 1134)], ['Scheibenwischermotor Fahrerseite V216', 'Stellmotor für Umluftklappe V113', 'Alarmhorn H12']);
+    eq('Tacho: 00662 vom echten Auto und die Anzeigen daneben, nur dort', [[661, 662, 663, 664, 665, 666].map((c) => name(0x17, c)), name(9, 662)], [['Temperaturanzeige', 'Drehzahlmesser', 'Geschwindigkeitsanzeige', 'Tankanzeige', 'Gurtwarnlampe', 'Gong'], null]);
     eq('Dieselbe Zahl ist außerhalb des Motors kein P-Code', identify(areaOf(9), 0x3103).p, '');
     const entries = [];
     for (const s of [{ code: null }, { code: 5 }, { code: 5, value: { id: 2, a: 1, b: 1 } }, { code: 6 }, { code: 5 }]) track(entries, s);
@@ -85,8 +86,8 @@
     const idle = async () => { await chain; await new Promise((r) => { const c = new MessageChannel(); c.port1.onmessage = r; c.port2.postMessage(0); }); };
     // Der Simulator wartet nicht wirklich. Deshalb tippt der „Nutzer“ genau dann, wenn die App auf die nächste Abfrage wartet.
     const user = (car, act) => {
-      const { clock } = car.sim;
-      car.bus.clock = { now: clock.now, sleep: (ms) => { if (ms === 300) act(); return clock.sleep(ms); } };
+      const linger = car.bus._linger.bind(car.bus);
+      car.bus._linger = (ms) => { act(); return linger(ms); };
     };
     const connect = async (options, demo = true) => {
       const car = await open(options);
@@ -143,6 +144,34 @@
     eq('Am Auto: Bremsen und Airbag nicht angesprochen', [0x03, 0x15].filter((n) => car.sim.touched.includes(n)), []);
     view.leave();
     eq('Am Auto: Motor des Simulators unberührt', car.sim.opt.running, false);
+
+    // Der Ablauf vom 31.12.2026, jetzt mit Pausen von mehreren Sekunden zwischen den Schritten
+    {
+      const phases = [];
+      const phase = () => { const s = `${box.querySelector('.act-name').textContent}: ${[...box.querySelectorAll('.note p')].filter((p) => !p.hidden).map((p) => p.textContent).slice(2).join(' ')}`; if (phases[phases.length - 1] !== s) phases.push(s); };
+      const patient = (car) => { let since = car.sim.time; user(car, () => { phase(); if (car.sim.time - since > 9000 && !find('Weiter').disabled) { since = car.sim.time; press('Weiter'); } }); };
+      car = await connect({ real: true, golf: true }, false);
+      patient(car);
+      await run(0x17);
+      eq('Tacho wie am echten Auto: läuft durch, alle Namen im Ergebnis', [/mit allen Bauteilen durch/.test(text()), rows(), car.sim.stats.unheard, car.sim.busy], [true, [['00662', 'Drehzahlmesser'], ['00663', 'Geschwindigkeitsanzeige'], ['00664', 'Tankanzeige'], ['00666', 'Gong']], 0, []]);
+      check('Vor dem ersten „Weiter“: noch nicht eingeschaltet, danach eingeschaltet, ohne Rohwerte', /^Drehzahlmesser: .*noch nicht eingeschaltet/.test(phases[0]) && phases.some((s) => /^Drehzahlmesser: .*Es ist eingeschaltet/.test(s)) && !phases.some((s) => /Rohwert/.test(s)), JSON.stringify(phases));
+      press('Ergebnis kopieren');
+      check('Im kopierten Ergebnis steht die Rückmeldung trotzdem', /1\. 00662: Drehzahlmesser\n   Keine Antwort, Rückmeldung Rohwert 37: 00 00, „Weiter“ getippt: 2/.test(copied), copied);
+
+      // Bricht die Verbindung doch ab, bleiben die Namen stehen, und es heißt nicht „lässt das gerade nicht zu“.
+      car = await connect({ real: true, golf: true }, false);
+      let turns = 0;
+      user(car, () => { turns++; if (turns === 1) press('Weiter'); if (turns === 4) car.sim.modules.find((m) => m.number === 0x17)._close(false); });
+      await run(0x17);
+      eq('Verbindung reißt ab: richtige Meldung, Bauteil bleibt stehen, nichts läuft', [/mitten im Test abgebrochen/.test(text()), /lässt das gerade nicht zu|Schalte die Zündung aus/.test(text()), rows(), car.sim.busy, WORKSHOP.leftover()], [true, false, [['00662', 'Drehzahlmesser']], [], false]);
+      car = await connect({ real: true, golf: true, testOnce: true }, false);
+      user(car, () => press('Stopp'));
+      await run(0x17);
+      press('Anderen Bereich wählen');
+      await run(0x17);
+      press('Ergebnis kopieren');
+      check('Echte Ablehnung: Der Grund steht im kopierten Ergebnis', /Abgelehnt mit Grund 22/.test(copied) && /lässt das gerade nicht zu/.test(copied), copied);
+    }
 
     // Meldet das Gateway den Tacho unter einer anderen Adresse, ist es nicht das geprüfte Auto.
     car = await open({ real: true });

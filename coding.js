@@ -242,7 +242,7 @@
 
   // Nachricht senden, auch eine lange: Jeder Teil wird einzeln bestätigt, erst dann kommt der nächste. Fehlt am Ende
   // ein Teil, ist die Nachricht unvollständig, und das Steuergerät führt sie nicht aus.
-  async function sendConfirmed(bus, payload) {
+  async function sendConfirmed(bus, payload, tries) {
     const c = bus.channel;
     await bus._drain();
     const body = [payload.length >> 8, payload.length & 255, ...payload];
@@ -251,7 +251,7 @@
       const last = i + 7 >= body.length;
       const seq = c.send;
       c.send = (c.send + 1) & 15;
-      frames = await sendPart(bus, [(last ? 0x10 : 0x00) | seq, ...body.slice(i, i + 7)], c.send, last);
+      frames = await sendPart(bus, [(last ? 0x10 : 0x00) | seq, ...body.slice(i, i + 7)], c.send, last, tries);
     }
     let message = await bus._receive(frames);
     for (let i = 0; i < 20; i++) {
@@ -263,10 +263,10 @@
   }
 
   // Wiederholt denselben Teil mit derselben Nummer, bis er bestätigt ist. Doppelte erkennt das Steuergerät an der Nummer.
-  async function sendPart(bus, frame, next, last) {
+  async function sendPart(bus, frame, next, last, tries = RESENDS) {
     const c = bus.channel;
     let waits = 0;
-    for (let i = 0; i < RESENDS; i++) {
+    for (let i = 0; i < tries; i++) {
       const frames = await (last ? bus._say(frame, c.single ? 2 : 0) : bus._raw(c.tx, frame, 1, PART_WAIT));
       if (frames.some((f) => f.data[0] === 0xa8)) {
         bus.channel = null;

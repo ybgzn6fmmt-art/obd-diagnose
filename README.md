@@ -63,7 +63,7 @@ gehört also nicht ungeprüft in öffentliche Foren oder Issues.
 - Im VW-Modus geht am echten Auto nur das, was einzeln freigegeben ist. Alles andere, was etwas verändert oder bewegt, läuft nur gegen den nachgebauten Golf. Freigegeben sind:
   - ab Version 12 das Löschen von Fehlercodes bei Klima, Bordnetz, Kombiinstrument, Gateway, Türen vorn, Komfortsystem, Anhänger und Einparkhilfe. Beim Anhänger hat es am 31.12.2026 am Auto geklappt.
   - ab Version 13 zwei Korrekturen unter „Codieren“: Scheinwerferreinigung abmelden (nur Bordnetz 3C0937049E) und altes Radio abmelden (nur Gateway 1K0907530K). Beides lässt sich zurückstellen und ist am Auto noch nicht getestet.
-  - ab Version 13 der Stellgliedtest am Kombiinstrument, am Auto noch nicht getestet.
+  - ab Version 13 der Stellgliedtest am Kombiinstrument. Am 31.12.2026 bewegte sich am Auto die Drehzahlnadel, dann brach die Verbindung ab. Version 14 behebt das, ist aber am Auto noch nicht getestet.
 
 ## Quellen
 
